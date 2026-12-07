@@ -11,13 +11,13 @@ import cv2
 import numpy as np
 from numba import njit, prange
 
-from .depth import wrap_pad
+from .depth import Depth, wrap_pad
 
 
-def max_shift_px(width: int, ipd_mm: float, near_m: float, factor: float) -> float:
+def max_shift_px(width: int, ipd_mm: float, near_m: float) -> float:
     """Groesste Verschiebung pro Auge in Pixeln (fuer das naechste Objekt)."""
     angle = math.atan(ipd_mm / 2000.0 / near_m)
-    return factor * angle / (2 * math.pi) * width
+    return angle / (2 * math.pi) * width
 
 
 def pole_fade(height: int, start_deg: float, end_deg: float) -> np.ndarray:
@@ -54,33 +54,61 @@ class StereoRenderer:
     def __init__(self, width, height, *, ipd_mm, near_m, factor, fade_start, fade_end,
                  sharpness=0.0, max_degrees=90.0):
         self.width, self.height = width, height
-        self.shift = max_shift_px(width, ipd_mm, near_m, factor)
+        self.natural, self.factor = max_shift_px(width, ipd_mm, near_m), factor
+        self.boost_range = 0.8 / 2 / 360 * width  # Verstaerkung klingt ab ~0.8 Grad Parallaxe ab
+        self.state = self.trust_off = None
         self.fade = pole_fade(height, fade_start, fade_end)
         self.sharpness = sharpness
         self.max_shift = max_degrees / 2 / 360 * width
 
-    def refine(self, depth: np.ndarray, frame: np.ndarray) -> np.ndarray:
+    def _parallax(self, near: np.ndarray) -> np.ndarray:
+        """Naehe (0..1) -> Verschiebung in Pixeln.
+
+        Entferntes wird um den Faktor verstaerkt, Nahes bleibt natuerlich. Wuerde man
+        alles gleich verstaerken, laege der Boden scheinbar auf Sitzhoehe.
+        """
+        natural = np.clip(near, 0, 1) * self.natural
+        boosted = natural * (1 + (self.factor - 1) * np.exp(-natural / self.boost_range))
+        # Sehr Nahes weich begrenzen (Augenkomfort).
+        return (self.max_shift * np.tanh(boosted / self.max_shift)).astype(np.float32)
+
+    def _previous_shift(self, depth: Depth, pad: int):
+        """Verschiebungen des letzten Bilds, der Bewegung im Bild nachgefuehrt."""
+        if self.state is None or depth.motion is None:
+            return np.zeros_like(self.trust_off), self.trust_off
+        small_pad, size = depth.near.shape[1] // 20, (self.width + 2 * pad, self.height)
+        trust = cv2.resize(wrap_pad(depth.trust.astype(np.float32), small_pad), size)
+        if not depth.motion.any():
+            return self.state, trust
+        motion = cv2.resize(wrap_pad(depth.motion, small_pad), size)
+        x = motion[..., 0] * (self.width / depth.near.shape[1]) + np.arange(size[0], dtype=np.float32)
+        y = motion[..., 1] * (self.height / depth.near.shape[0]) + np.arange(size[1], dtype=np.float32)[:, None]
+        return cv2.remap(self.state, x, y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE), trust
+
+    def refine(self, depth: Depth, frame: np.ndarray) -> np.ndarray:
         """Tiefe hochskalieren und an den Kanten des Originalbilds ausrichten."""
         # Auch hier mit Ueberlappung rechnen, damit die Naht hinten sauber bleibt.
-        small_pad, pad = depth.shape[1] // 20, self.width // 20
-        big = cv2.resize(wrap_pad(depth, small_pad), (self.width + 2 * pad, self.height),
-                         interpolation=cv2.INTER_LINEAR)
-        shift = np.clip(big, 0, 1) * self.shift
-        # Sehr Nahes weich begrenzen, sonst schielt man beim Blick auf den Boden.
-        shift = (self.max_shift * np.tanh(shift / self.max_shift)).astype(np.float32)
+        small_width = depth.near.shape[1]
+        small_pad, pad = small_width // 20, self.width // 20
+        if self.trust_off is None:
+            self.trust_off = np.zeros((self.height, self.width + 2 * pad), np.float32)
+        shift = cv2.resize(wrap_pad(self._parallax(depth.near), small_pad),
+                           (self.width + 2 * pad, self.height), interpolation=cv2.INTER_LINEAR)
 
         # Unschaerfe der hochskalierten Tiefe in Pixeln bestimmt die Breite der Kantenzone.
-        reach = max(1, round(1.75 * self.width / depth.shape[1]))
+        reach = max(1, round(1.75 * self.width / small_width))
         kernel = np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)
         near, far = cv2.dilate(shift, kernel), cv2.erode(shift, kernel)
         threshold = max(0.75, self.width / 3840)
         brightness = 255.0 / np.iinfo(frame.dtype).max
-        shift = _snap_edges(wrap_pad(frame, pad), shift, near, far, threshold, 2 * reach, brightness)
+        old, trust = self._previous_shift(depth, pad)
+        self.state = _snap_edges(wrap_pad(frame, pad), shift, near, far, old, trust,
+                                 threshold, 2 * reach, brightness)
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
-        shift = cv2.dilate(shift, np.ones((5, 5), np.uint8))
+        shift = cv2.dilate(self.state, np.ones((5, 5), np.uint8))
         return shift[:, pad:-pad] * self.fade
 
-    def render(self, frame: np.ndarray, depth: np.ndarray) -> np.ndarray:
+    def render(self, frame: np.ndarray, depth: Depth) -> np.ndarray:
         """Liefert das fertige Top-Bottom-Bild: linkes Auge oben, rechtes unten."""
         shift = np.ascontiguousarray(self.refine(depth, frame), dtype=np.float32)
         frame = sharpen(frame, self.sharpness)  # erst nach der Tiefe, einmal fuer beide Augen
@@ -91,14 +119,24 @@ class StereoRenderer:
         return out
 
 
+@njit(nogil=True, cache=True)
+def _settle(value, old, trust, same_surface):
+    if abs(value - old) > same_surface:
+        return value
+    return value + 0.85 * trust * (old - value)
+
+
 @njit(parallel=True, nogil=True, cache=True)
-def _snap_edges(img, shift, near, far, threshold, window, brightness):
+def _snap_edges(img, shift, near, far, old, trust, threshold, window, brightness):
     """Macht aus weichen Tiefenkanten exakte Objektkonturen.
 
     Jedes Pixel der Kantenzone wird entweder ganz dem Objekt (near) oder ganz dem
     Hintergrund (far) zugeordnet, je nachdem, welcher Seite seine Farbe im
     Originalbild aehnlicher ist. So bleibt ein Pfosten ueberall gleich tief und
     bekommt keinen Hof.
+
+    Gegen Flackern zaehlt auch die Entscheidung des letzten Bilds (old), und kleine
+    Aenderungen derselben Flaeche werden nur langsam uebernommen.
     """
     height, width = shift.shape
     out = shift.copy()
@@ -107,6 +145,7 @@ def _snap_edges(img, shift, near, far, threshold, window, brightness):
         for x in range(width):
             span = near[y, x] - far[y, x]
             if span <= threshold:
+                out[y, x] = _settle(shift[y, x], old[y, x], trust[y, x], threshold)
                 continue
             sums = np.zeros((2, 3))
             counts = np.zeros(2)
@@ -127,7 +166,11 @@ def _snap_edges(img, shift, near, far, threshold, window, brightness):
                     to_far += (img[y, x, c] - sums[1, c] / counts[1]) ** 2
                 to_near, to_far = math.sqrt(to_near) * brightness, math.sqrt(to_far) * brightness
                 vote += (to_far - to_near) / (to_far + to_near + 20.0)
-            out[y, x] = near[y, x] if vote > 0 else far[y, x]
+            if trust[y, x] > 0:
+                level = (old[y, x] - far[y, x]) / span - 0.5
+                vote += 1.6 * trust[y, x] * min(max(level, -0.5), 0.5)
+            value = near[y, x] if vote > 0 else far[y, x]
+            out[y, x] = _settle(value, old[y, x], trust[y, x], max(threshold, 0.4 * span))
     return out
 
 

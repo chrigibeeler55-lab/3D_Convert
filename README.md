@@ -98,10 +98,10 @@ Deshalb immer das 8K-Original verwenden, nie eine Proxy-Datei.
 
 | Einstellung | Wirkung |
 |---|---|
-| `PARALLAX_FACTOR` | 3D-Stärke: 0.5 dezent, 1.0 natürlich, 2.0 kräftig (Standard) |
-| `SHARPNESS` | Schärfung: 0 = Original, 0.5 = Standard, 1.0 = stark |
+| `PARALLAX_FACTOR` | 3D-Stärke für Entferntes: 1.0 natürlich, 2.0 kräftig (Standard) |
+| `SHARPNESS` | Schärfung: 0 = Original, 0.3 = Standard, 0.6 = stark (kann flimmern) |
 | `IPD_MM` | Augenabstand |
-| `NEAR_DISTANCE_M` | Entfernung des nächsten Objekts, draussen meist die Kamerahöhe über dem Boden; kleiner = mehr 3D |
+| `EYE_HEIGHT_M` | gefühlte Augenhöhe; grösser = Boden weiter weg |
 | `TEMPORAL_SMOOTHING` | höher = weniger Flackern |
 | `DEPTH_DETAIL` | 756 für feinere Tiefe bei dünnen Objekten, langsamer |
 | `MAX_PARALLAX_DEG` | Obergrenze für sehr nahe Objekte; kleiner = angenehmer |

@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import convert_3d
-from vr3d.depth import DepthEstimator, PanoramaViews
+from vr3d.depth import Depth, DepthEstimator, PanoramaViews
 from vr3d.stereo import StereoRenderer, _render_eye
 from vr3d.video import ConvertError, _frame_rate, find_tool
 
@@ -78,7 +78,7 @@ def test_poles_untouched():
     img = np.random.default_rng(2).integers(0, 255, (256, 512, 3), np.uint8)
     renderer = StereoRenderer(512, 256, ipd_mm=64, near_m=0.3, factor=1, fade_start=50,
                               fade_end=80)
-    out = renderer.render(img, np.ones((64, 128), np.float32))
+    out = renderer.render(img, Depth(np.ones((64, 128), np.float32)))
     for rows in (slice(0, 14), slice(-14, None)):
         assert (out[:256][rows] == img[rows]).all() and (out[256:][rows] == img[rows]).all()
     assert (out[128] != img[128]).any()
@@ -97,7 +97,7 @@ def test_smoothing_reduces_flicker():
     def flicker(smoothing):
         fake_model.calls = 0
         estimator = DepthEstimator(fake_model, 224, smoothing)
-        maps = [estimator(frame) for _ in range(12)]
+        maps = [estimator(frame).near for _ in range(12)]
         return np.mean([np.abs(a - b).mean() for a, b in zip(maps[4:], maps[5:])])
 
     assert flicker(0.6) < 0.6 * flicker(0.0)

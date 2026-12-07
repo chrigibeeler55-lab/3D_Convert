@@ -6,6 +6,7 @@ Ergebnis: relative Naehe je Pixel, 0.0 = weit weg, 1.0 = ganz nah.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -140,6 +141,14 @@ class DepthModel:
         return depth.float().cpu().numpy()
 
 
+@dataclass
+class Depth:
+    """Kleine Tiefenkarte plus Bewegung zum vorherigen Bild (fuer ruhige Kanten)."""
+    near: np.ndarray                   # 0 = weit weg, 1 = ganz nah
+    motion: np.ndarray | None = None   # Verschiebung zum vorherigen Bild in Pixeln
+    trust: np.ndarray | None = None    # 0..1: Wie sicher ist diese Verschiebung?
+
+
 class DepthEstimator:
     """Frame rein, stabile und nahtlose (kleine) Tiefenkarte raus."""
 
@@ -154,7 +163,7 @@ class DepthEstimator:
     def reset(self) -> None:
         self.range = self.prev_depth = self.prev_gray = None
 
-    def __call__(self, frame: np.ndarray) -> np.ndarray:
+    def __call__(self, frame: np.ndarray) -> Depth:
         size = (self.views.width, self.views.height)
         small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
         if small.dtype == np.uint16:
@@ -169,10 +178,11 @@ class DepthEstimator:
         if self.prev_gray is not None and self._is_cut(gray):
             self.reset()
         depth = self._normalize(depth)
+        motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:
-            depth = self._smooth(depth, gray)
+            depth, motion, trust = self._smooth(depth, gray)
         self.prev_depth, self.prev_gray = depth, gray
-        return depth
+        return Depth(depth, motion, trust)
 
     def _is_cut(self, gray: np.ndarray) -> bool:
         """Szenenschnitt? Dann darf nicht mit dem alten Bild gemischt werden."""
@@ -185,19 +195,20 @@ class DepthEstimator:
         # Nur +-45 Grad auswerten: Direkt ueber/unter der Kamera ist die Geometrie extrem.
         band = depth[self.views.height // 4:self.views.height * 3 // 4]
         now = np.percentile(band, (2, 99))
-        self.range = now if self.range is None else 0.5 * self.range + 0.5 * now
+        self.range = now if self.range is None else 0.9 * self.range + 0.1 * now
         low, high = self.range
         if high - low < 1e-6:
             return np.zeros_like(depth)
         return np.clip((depth - low) / (high - low), 0, 1).astype(np.float32)
 
-    def _smooth(self, depth: np.ndarray, gray: np.ndarray) -> np.ndarray:
+    def _smooth(self, depth: np.ndarray, gray: np.ndarray):
         """Mischt mit der vorherigen Tiefe, die vorher per Optical Flow
         an die neue Position der Objekte verschoben wird (kein Nachziehen)."""
         h, w = gray.shape
         pad = self.pad
         now, before = wrap_pad(gray, pad), wrap_pad(self.prev_gray, pad)
         flow = self.flow.calc(now, before, None)
+        flow[np.abs(flow).max(axis=2) < 0.3] = 0  # Rauschen ist keine Bewegung
         ys, xs = np.mgrid[0:h, 0:w + 2 * pad].astype(np.float32)
         map_x, map_y = xs + flow[..., 0], ys + flow[..., 1]
 
@@ -208,5 +219,6 @@ class DepthEstimator:
         old_depth = warp(wrap_pad(self.prev_depth, pad))
         error = cv2.blur(cv2.absdiff(warp(before), gray).astype(np.float32), (5, 5))
         # Wo der Flow nicht passt (Fehler > ~20 Graustufen), zaehlt nur das neue Bild.
-        trust = self.smoothing * np.clip(1.0 - error / 20.0, 0, 1)
-        return depth * (1 - trust) + old_depth * trust
+        trust = np.clip(1.0 - error / 20.0, 0, 1)
+        weight = self.smoothing * trust
+        return depth * (1 - weight) + old_depth * weight, flow[:, pad:-pad], trust
