@@ -174,10 +174,16 @@ class People:
             return  # hebt sich nicht ab, z. B. ein Plakat an der Wand
         person.near = value if person.near is None else 0.8 * person.near + 0.2 * value
 
-        # Person = deutlich vor dem Hintergrund, aber nicht viel naeher als der Koerper
+        # Person = deutlich vor dem Hintergrund, aber nicht viel naeher als der Koerper.
+        # Der Kern braucht fast Koerpertiefe, sonst verschmilzt er mit jemandem dahinter.
+        # Am Kopf gilt weniger, und rund um den Kern zaehlt auch der weiche Rand dazu.
         gap = body - behind
-        mask = ((gap > 0.15 * contrast) & (depth > behind + 0.5 * gap) & (depth < body + 0.5 * contrast)
-                & (cols > x0 - 0.12 * (x1 - x0)) & (cols < x1 + 0.12 * (x1 - x0)) & (rows > y0 - 0.06 * (y1 - y0)))
+        frame_zone = ((cols > x0 - 0.12 * (x1 - x0)) & (cols < x1 + 0.12 * (x1 - x0)) & (rows > y0 - 0.06 * (y1 - y0))
+                      & (gap > 0.15 * contrast) & (depth < body + 0.5 * contrast))
+        head = (rows < y0 + 0.22 * (y1 - y0)) & (np.abs(cols - (x0 + x1) / 2) < 0.3 * (x1 - x0))
+        core = frame_zone & (depth > behind + np.where(head, 0.62, 0.74) * gap)
+        rim = cv2.dilate(core.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        mask = core | (rim & frame_zone & (depth > behind + 0.5 * gap))
         _, labels = cv2.connectedComponents(mask.astype(np.uint8))
         inside = labels[torso & mask]
         if not len(inside):
