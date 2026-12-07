@@ -182,7 +182,8 @@ def test_person_gets_head_back_and_poster_is_ignored():
     people = People(lambda frame: [(box, 0.9)], zoomed)
     result, solid = people(np.zeros((1000, 2000, 3), np.uint8), near)
     assert result[465, 0] == pytest.approx(0.2, abs=0.01) and solid[465, -2] == 1
-    assert result[465, 60] == pytest.approx(0.05) and solid[465, 60] == 0
+    assert result[465, 100] == pytest.approx(0.05) and solid[465, 100] == 0
+    assert np.abs(np.diff(result[500])).max() < 0.05          # weicher Auslauf, kein harter Sprung
 
     flat = np.full_like(near, 0.05)
     people = People(lambda frame: [(box, 0.9)], zoomed)

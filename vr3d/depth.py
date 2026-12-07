@@ -134,13 +134,19 @@ class DepthModel:
         self.std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(3, 1, 1)
 
     def __call__(self, bgr: np.ndarray) -> np.ndarray:
-        torch = self.torch
-        rgb = np.ascontiguousarray(bgr[:, :, ::-1])
-        x = torch.from_numpy(rgb).to(self.device).permute(2, 0, 1).float() / 255
-        x = ((x - self.mean) / self.std)[None].to(self.dtype)
-        with torch.inference_mode():
-            depth = self.model(pixel_values=x).predicted_depth[0]
-        return depth.float().cpu().numpy()
+        return self.batch([bgr])[0]
+
+    def batch(self, images: list[np.ndarray], size: int = 8) -> list[np.ndarray]:
+        """Mehrere gleich grosse Bilder gemeinsam rechnen (viel schneller auf der Grafikkarte)."""
+        torch, result = self.torch, []
+        for start in range(0, len(images), size):
+            rgb = np.ascontiguousarray(np.stack(images[start:start + size])[..., ::-1])
+            x = torch.from_numpy(rgb).to(self.device).permute(0, 3, 1, 2).float() / 255
+            x = ((x - self.mean) / self.std).to(self.dtype)
+            with torch.inference_mode():
+                depth = self.model(pixel_values=x).predicted_depth
+            result.extend(depth.float().cpu().numpy())
+        return result
 
 
 @dataclass
@@ -149,7 +155,7 @@ class Depth:
     near: np.ndarray                   # Augenhoehe / Entfernung: 0 = unendlich, 1 = eine Augenhoehe weit
     motion: np.ndarray | None = None   # Verschiebung zum vorherigen Bild in Pixeln
     trust: np.ndarray | None = None    # 0..1: Wie sicher ist diese Verschiebung?
-    people: np.ndarray | None = None   # 0..1: Hier ist sicher eine Person
+    people: np.ndarray | None = None   # 0..1: Person samt Umgebung (fertig geglaettet)
 
 
 class DepthEstimator:
@@ -189,7 +195,7 @@ class DepthEstimator:
         self.prev_depth, self.prev_gray = depth, gray
         solid = None
         if self.people:
-            depth, solid = self.people(frame, depth)
+            depth, solid = self.people(frame, depth, motion, trust)
         return Depth(depth, motion, trust, solid)
 
     def _is_cut(self, gray: np.ndarray) -> bool:

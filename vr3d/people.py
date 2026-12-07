@@ -20,7 +20,6 @@ MODEL_FILE = Path(__file__).resolve().parent.parent / "models" / "yolox_s.onnx"
 
 TILE = 640               # Eingabegroesse von YOLOX
 CROP = (336, 420)        # Groesse einer herangezoomten Person fuer die Tiefen-KI
-MAX_PEOPLE = 16
 MIN_HEIGHT, MAX_HEIGHT = 2.5, 85.0  # Groesse im Bild in Grad
 
 
@@ -68,7 +67,8 @@ class Detector:
                         scores.append(score)
         result = []
         for i in np.argsort(scores)[::-1]:
-            if all(overlap(boxes[i], other) < 0.6 for other, _ in result):
+            # In einer Menge verdecken sich Leute stark: nur echte Doppelfunde verwerfen.
+            if all(similarity(boxes[i], other) < 0.55 for other, _ in result):
                 result.append((boxes[i], float(scores[i])))
         return result
 
@@ -85,14 +85,20 @@ class Detector:
                 yield boxes[int(i)], score[int(i)]
 
 
-def overlap(a: np.ndarray, b: np.ndarray) -> float:
-    """Gemeinsame Flaeche, bezogen auf den kleineren Rahmen; rechnet ueber die Bildnaht hinweg."""
+def _unwrap(box: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Gleicher Rahmen, aber ohne 360-Grad-Sprung gegenueber der Referenz."""
+    return box + (round((reference[0] - box[0]) / 360) * 360, 0, 0, 0)
+
+
+def similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Gemeinsame Flaeche / Gesamtflaeche; rechnet ueber die Bildnaht hinweg."""
     shift = (a[0] + a[2] / 2 - b[0] - b[2] / 2 + 180) % 360 - 180
     w = (a[2] + b[2]) / 2 - abs(shift)
     h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
     if min(w, a[2], b[2]) <= 0 or h <= 0:
         return 0.0
-    return min(w, a[2], b[2]) * h / min(a[2] * a[3], b[2] * b[3])
+    common = min(w, a[2], b[2]) * h
+    return common / (a[2] * a[3] + b[2] * b[3] - common)
 
 
 @dataclass(eq=False)
@@ -102,6 +108,18 @@ class Person:
     missing: int = 0
     near: float | None = None
     strength: float = 0.0  # weiches Ein- und Ausblenden statt eines Sprungs
+
+
+@dataclass(eq=False)
+class Job:
+    """Ergebnis fuer eine Person, bereit zum Eintragen ins Panorama."""
+    near: float
+    strength: float
+    region: tuple
+    shape: np.ndarray   # Tiefe des Koerpers
+    mask: np.ndarray    # Umriss
+    halo: np.ndarray    # Bereich, in dem der Hintergrund bereinigt wird
+    behind: np.ndarray  # Tiefe dieses Hintergrunds
 
 
 class People:
@@ -114,51 +132,73 @@ class People:
     def reset(self) -> None:
         self.persons: list[Person] = []
         self.count = 0
+        self.last = None  # (Personenkarte, Tiefe) des letzten Bilds
 
-    def __call__(self, frame: np.ndarray, near: np.ndarray):
-        """Liefert die verbesserte Tiefe und eine Karte, wo sicher Personen sind (oder None)."""
+    def __call__(self, frame: np.ndarray, near: np.ndarray, motion=None, trust=None):
+        """Liefert die verbesserte Tiefe und eine Karte der Personen samt Umgebung (oder None).
+
+        motion/trust: Bewegung zum letzten Bild, damit Umrisse ueber die Zeit ruhig bleiben.
+        """
         if frame.dtype == np.uint16:
             frame = (frame >> 8).astype(np.uint8)
         if self.count % 2 == 0:
             self._track(self.detector(frame))
         self.count += 1
         active = [p for p in self.persons if p.hits > 1 and MIN_HEIGHT < p.box[3] < MAX_HEIGHT]
-        active = sorted(active, key=lambda p: -p.box[3])[:MAX_PEOPLE]
-        if not active:
-            return near, None
-        result, solid = near.copy(), np.zeros_like(near)
         for person in active:
             step = 0.15 if person.missing < 3 else -0.25
             person.strength = float(np.clip(person.strength + step, 0, 1))
-        for person in reversed(active):  # kleine (ferne) zuerst, nahe liegen darueber
-            self._draw(person, frame, near, result, solid)
-        return result, solid
+        if not active and self.last is None:
+            return near, None
+
+        regions = [_region(p.box) for p in active]
+        depths = _run(self.model, [_cut(frame, region, CROP) for region in regions])
+        jobs = [self._shape(p, region, depth, near) for p, region, depth in zip(active, regions, depths)]
+        jobs = sorted((job for job in jobs if job is not None), key=lambda job: job.near)
+        clean, value = near.copy(), near.copy()
+        solid, power = np.zeros_like(near), np.zeros_like(near)
+        for job in jobs:
+            _paste(clean, job.region, job.behind, job.halo * job.strength)
+        for job in jobs:  # ferne zuerst, nahe liegen darueber
+            _paste(value, job.region, job.shape, job.mask)
+            _paste(power, job.region, np.full_like(job.shape, job.strength), job.mask)
+            _paste(solid, job.region, np.ones_like(job.shape), job.mask)
+        # Koerpertiefe etwas ueber den Umriss hinaus fortsetzen
+        sure, sigma = (solid > 0.7).astype(np.float32), near.shape[1] / 500
+        spread = cv2.GaussianBlur(sure, (0, 0), sigma)
+        edge = (sure == 0) & (spread > 1e-3)
+        value, power = (np.where(edge, cv2.GaussianBlur(img * sure, (0, 0), sigma) / np.maximum(spread, 1e-4), img)
+                        .astype(np.float32) for img in (value, power))
+        solid, value, power = self._steady(solid, value, power, motion, trust)
+        return _soft_edges(clean, value, power, cv2.GaussianBlur(solid, (0, 0), near.shape[1] / 2000))
 
     def _track(self, found) -> None:
         first = self.count == 0
-        free = list(self.persons)
-        for box, score in found:
-            match = max(free, key=lambda p: overlap(p.box, box), default=None)
-            if match is not None and overlap(match.box, box) > 0.5 and 0.6 < box[3] / match.box[3] < 1.6:
-                free.remove(match)
-                match.box, match.hits, match.missing = box, match.hits + 1, 0
-            elif score > 0.4:
-                self.persons.append(Person(box, hits=2 if first else 1, strength=float(first)))
-        for person in free:  # kurz nicht erkannt: Person trotzdem noch behalten
-            person.missing += 1
+        pairs = sorted(((similarity(p.box, box), i, k) for i, p in enumerate(self.persons)
+                        for k, (box, _) in enumerate(found)), reverse=True)
+        used, taken = set(), set()
+        for score, i, k in pairs:  # beste Uebereinstimmung zuerst, wichtig im Gedraenge
+            if score < 0.3:
+                break
+            if i in used or k in taken:
+                continue
+            used.add(i)
+            taken.add(k)
+            person = self.persons[i]
+            person.box = 0.4 * person.box + 0.6 * _unwrap(found[k][0], person.box)
+            person.hits, person.missing = person.hits + 1, 0
+        for i, person in enumerate(self.persons):  # kurz nicht erkannt: trotzdem noch behalten
+            if i not in used:
+                person.missing += 1
         self.persons = [p for p in self.persons if p.missing <= 5]
+        self.persons += [Person(box, hits=2 if first else 1, strength=float(first))
+                         for k, (box, score) in enumerate(found) if k not in taken and score > 0.3]
 
-    def _draw(self, person: Person, frame: np.ndarray, near: np.ndarray, result: np.ndarray, solid: np.ndarray) -> None:
+    def _shape(self, person: Person, region, depth: np.ndarray, near: np.ndarray):
+        """Trennt die Person in ihrem Ausschnitt vom Hintergrund."""
         x, y, w, h = person.box
-        # Ausschnitt mit Umgebung, passend zum Seitenverhaeltnis der KI-Eingabe
-        crop_h = max(h * 1.35, w * 1.5 * CROP[1] / CROP[0])
-        crop_w = crop_h * CROP[0] / CROP[1]
-        left, top = x + w / 2 - crop_w / 2, y + h / 2 - crop_h / 2
-        region = (left, top, crop_w, crop_h)
-        depth = np.asarray(self.model(_cut(frame, region, CROP)), np.float32)
+        left, top, crop_w, crop_h = region
         here = _cut(near, region, CROP)
-
-        # Rahmen der Person im Ausschnitt
         sx, sy = CROP[0] / crop_w, CROP[1] / crop_h
         x0, x1 = (x - left) * sx, (x + w - left) * sx
         y0, y1 = (y - top) * sy, (y + h - top) * sy
@@ -167,31 +207,32 @@ class People:
                  & (cols > x0 + 0.35 * (x1 - x0)) & (cols < x0 + 0.65 * (x1 - x0)))
         outside = ((cols < x0) | (cols > x1)).ravel()
         if torso.sum() < 20 or outside.sum() < 20:
-            return
+            return None
         body = float(np.median(depth[torso]))
-        # Hintergrund je Zeile, denn der Boden wird nach unten hin immer naeher
-        behind = cv2.blur(np.percentile(depth[:, outside], 25, axis=1).astype(np.float32)[:, None], (1, 9))
+        # Hintergrund je Zeile, denn der Boden wird nach unten hin immer naeher. Der niedrige
+        # Anteil findet ihn auch zwischen dicht stehenden Personen.
+        behind = cv2.blur(np.percentile(depth[:, outside], 15, axis=1).astype(np.float32)[:, None], (1, 9))
         contrast = body - float(behind[:CROP[1] // 2].min())
         value = float(np.median(here[torso]))
-        here_behind = np.percentile(here[:, outside], 25, axis=1)[:, None]
+        here_behind = np.percentile(here[:, outside], 15, axis=1)[:, None]
         if contrast <= 1e-3 or value < 1.1 * float(np.median(here_behind[int(y0):int((y0 + y1) / 2)])):
-            return  # hebt sich nicht ab, z. B. ein Plakat an der Wand
-        person.near = value if person.near is None else 0.8 * person.near + 0.2 * value
+            return None  # hebt sich nicht ab, z. B. ein Plakat an der Wand
+        person.near = value if person.near is None else 0.85 * person.near + 0.15 * value
 
         # Person = deutlich vor dem Hintergrund, aber nicht viel naeher als der Koerper.
         # Der Kern braucht fast Koerpertiefe, sonst verschmilzt er mit jemandem dahinter.
         # Am Kopf gilt weniger, und rund um den Kern zaehlt auch der weiche Rand dazu.
         gap = body - behind
-        frame_zone = ((cols > x0 - 0.12 * (x1 - x0)) & (cols < x1 + 0.12 * (x1 - x0)) & (rows > y0 - 0.06 * (y1 - y0))
-                      & (gap > 0.15 * contrast) & (depth < body + 0.5 * contrast))
+        zone = ((cols > x0 - 0.12 * (x1 - x0)) & (cols < x1 + 0.12 * (x1 - x0)) & (rows > y0 - 0.06 * (y1 - y0))
+                & (gap > 0.15 * contrast) & (depth < body + 0.5 * contrast))
         head = (rows < y0 + 0.22 * (y1 - y0)) & (np.abs(cols - (x0 + x1) / 2) < 0.3 * (x1 - x0))
-        core = frame_zone & (depth > behind + np.where(head, 0.62, 0.74) * gap)
+        core = zone & (depth > behind + np.where(head, 0.62, 0.74) * gap)
         rim = cv2.dilate(core.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
-        mask = core | (rim & frame_zone & (depth > behind + 0.5 * gap))
+        mask = core | (rim & zone & (depth > behind + 0.5 * gap))
         _, labels = cv2.connectedComponents(mask.astype(np.uint8))
         inside = labels[torso & mask]
         if not len(inside):
-            return
+            return None
         # Minimal erweitern, damit feine Haare dazugehoeren
         mask = cv2.dilate((labels == np.bincount(inside).argmax()).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
 
@@ -199,11 +240,84 @@ class People:
         relief = 0.15 * float(np.clip((h - 12) / 30, 0, 1))
         shape = person.near * np.clip(1 + (depth - body) / max(body, 1e-3), 1 - relief, 1 + relief)
         # Neben der Person darf kein Rest der alten, ungenauen Silhouette stehen bleiben
-        zone = ((cols > x0 - 0.35 * (x1 - x0)) & (cols < x1 + 0.35 * (x1 - x0))
-                & (rows > y0 - 0.12 * (y1 - y0)) & (gap > 0.15 * contrast))
-        halo = zone & ~mask & (depth < behind + 0.3 * gap) & (here > here_behind + 0.1 * (person.near - here_behind))
-        _paste(result, region, np.where(mask, shape, here_behind), (mask | halo) * person.strength)
-        _paste(solid, region, np.ones_like(depth), mask * person.strength)
+        around = ((cols > x0 - 0.35 * (x1 - x0)) & (cols < x1 + 0.35 * (x1 - x0))
+                  & (rows > y0 - 0.12 * (y1 - y0)) & (gap > 0.35 * contrast))
+        halo = around & (mask | ((depth < behind + 0.3 * gap)
+                                 & (here > here_behind + 0.3 * (person.near - here_behind))))
+        return Job(person.near, person.strength, region, shape.astype(np.float32), mask.astype(np.float32),
+                   cv2.blur(halo.astype(np.float32), (9, 9)), np.broadcast_to(here_behind, depth.shape))
+
+    def _steady(self, solid, value, power, motion, trust):
+        """Mittelt Umriss und Tiefe mit dem letzten Bild, der Bewegung nachgefuehrt."""
+        if self.last is not None and motion is not None:
+            h, w = solid.shape
+            pad = w // 20
+            motion = cv2.blur(motion, (9, 9))  # ein Koerper bewegt sich gleichmaessig
+            ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+            old_solid, old_value, old_power = (
+                cv2.remap(cv2.copyMakeBorder(img, 0, 0, pad, pad, cv2.BORDER_WRAP), xs + motion[..., 0] + pad,
+                          ys + motion[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                for img in self.last)
+            # Wo die Person nur noch im alten Bild ist, gilt deren alte Tiefe.
+            gone = (power < 0.02) & (old_solid > 0.05)
+            value, power = np.where(gone, old_value, value), np.where(gone, old_power, power)
+            keep = (0.55 * np.clip(2 * trust, 0, 1)).astype(np.float32)
+            solid = solid * (1 - keep) + old_solid * keep
+        self.last = (solid, value, power) if solid.max() > 0.02 else None
+        return solid, value, power
+
+
+def _region(box) -> tuple:
+    """Ausschnitt mit Umgebung, passend zum Seitenverhaeltnis der KI-Eingabe."""
+    x, y, w, h = box
+    crop_h = max(h * 1.35, w * 1.5 * CROP[1] / CROP[0])
+    crop_w = crop_h * CROP[0] / CROP[1]
+    return x + w / 2 - crop_w / 2, y + h / 2 - crop_h / 2, crop_w, crop_h
+
+
+def _run(model, crops) -> list[np.ndarray]:
+    """Rechnet viele Personen stapelweise, wenn das Modell es kann (Grafikkarte)."""
+    if hasattr(model, "batch"):
+        return model.batch(crops)
+    return [np.asarray(model(crop), np.float32) for crop in crops]
+
+
+def _soft_edges(near, value, power, solid):
+    """Setzt Personen vor den Hintergrund und laesst die Tiefe daneben weich auslaufen.
+
+    Ein harter Sprung reisst das Bild an der Kante auf; bei Bewegung flimmert das. Mit
+    einem weichen Auslauf wird der Hintergrund neben der Person nur minimal gedehnt.
+    """
+    inside = (solid > 0.5).astype(np.uint8)
+    if not inside.any():
+        return near, None
+    pad = near.shape[1] // 40
+
+    def wrap(img):
+        return cv2.copyMakeBorder(img, 0, 0, pad, pad, cv2.BORDER_WRAP)
+
+    distance, labels = cv2.distanceTransformWithLabels(
+        1 - wrap(inside), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    distance, hit = distance[:, pad:-pad], wrap(inside) > 0
+
+    def from_nearest_person(img):
+        lookup = np.zeros(labels.max() + 1, np.float32)
+        lookup[labels[hit]] = wrap(img)[hit]
+        return cv2.blur(lookup[labels], (9, 9))[:, pad:-pad]
+
+    jump = np.maximum(from_nearest_person(value) - near, 0)
+    power = np.where(inside > 0, power, from_nearest_person(power))
+    # Breite des Auslaufs waechst mit dem Tiefensprung (1.0 entspricht rund 1.2 Grad je Auge)
+    reach = np.clip(near.shape[1] / 360 * (1 + 3 * 1.2 * jump), 4, pad)
+    t = np.clip(1 - distance / reach, 0, 1)
+    amount = np.clip((solid - 0.2) / 0.6, 0, 1)
+    result = np.maximum(near + (np.maximum(value, near * 0.9) - near) * amount, near + jump * t * t * (3 - 2 * t))
+    result = near + (result - near) * power
+
+    # Umgebung, in der nichts mehr nachgeschaerft oder nachjustiert wird (mindestens rund 1 Grad)
+    zone = np.clip((1.4 * reach - distance) / (0.4 * reach), 0, 1) * (distance < pad) * power
+    zone = zone.astype(np.float32)
+    return np.where(zone > 0, cv2.GaussianBlur(result.astype(np.float32), (3, 3), 0), result).astype(np.float32), zone
 
 
 def _cut(img: np.ndarray, region, size) -> np.ndarray:

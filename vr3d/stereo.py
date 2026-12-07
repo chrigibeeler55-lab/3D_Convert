@@ -41,7 +41,36 @@ def _lanczos_table() -> np.ndarray:
 _LANCZOS = _lanczos_table()
 
 
-def sharpen(frame: np.ndarray, amount: float) -> np.ndarray:
+def _moving(depth: Depth, shape) -> np.ndarray | None:
+    """0..1: Wo bewegt sich etwas? (in Bildgroesse)"""
+    if depth.motion is None:
+        return None
+    moving = (np.abs(depth.motion).max(axis=2) > 0).astype(np.float32)
+    if depth.people is not None:
+        moving = np.maximum(moving, depth.people)
+    return cv2.resize(cv2.blur(cv2.dilate(moving, np.ones((9, 9), np.uint8)), (9, 9)), (shape[1], shape[0]))
+
+
+def calm_motion(frame: np.ndarray, depth: Depth) -> np.ndarray:
+    """Entfernt Kompressionsrauschen rund um bewegte Personen; Kanten bleiben erhalten."""
+    if depth.people is None or depth.motion is None or frame.dtype != np.uint8:
+        return frame
+    rows = np.flatnonzero(depth.people.max(axis=1) > 0)
+    if not len(rows):
+        return frame
+    scale = frame.shape[0] / depth.people.shape[0]
+    top, bottom = int(rows[0] * scale), min(frame.shape[0], int((rows[-1] + 1) * scale) + 1)
+    part = frame[top:bottom]
+    weight = cv2.resize(depth.people, (frame.shape[1], frame.shape[0]))[top:bottom, :, None]
+    y, cr, cb = cv2.split(cv2.cvtColor(part, cv2.COLOR_BGR2YCrCb))
+    smooth = cv2.merge([cv2.bilateralFilter(y, 5, 14, 2), cv2.medianBlur(cr, 5), cv2.medianBlur(cb, 5)])
+    smooth = cv2.cvtColor(smooth, cv2.COLOR_YCrCb2BGR)
+    frame = frame.copy()
+    frame[top:bottom] = np.rint(part + (smooth.astype(np.float32) - part) * weight).astype(np.uint8)
+    return frame
+
+
+def sharpen(frame: np.ndarray, amount: float, moving: np.ndarray | None = None) -> np.ndarray:
     """Hebt feine Details an (Unscharf-Maske), auch ueber die 360-Grad-Naht hinweg."""
     if amount <= 0:
         return frame
@@ -51,6 +80,8 @@ def sharpen(frame: np.ndarray, amount: float) -> np.ndarray:
     # Nur Helligkeit, und erst oberhalb des Kompressionsrauschens: sonst flimmert es.
     noise = 2.5 / 255 * top
     detail = amount * np.sign(detail) * np.maximum(np.abs(detail) - noise, 0)
+    if moving is not None:  # Schaerfung auf Bewegtem wuerde flimmern
+        detail = detail * (1 - moving)
     depth = cv2.CV_8U if frame.dtype == np.uint8 else cv2.CV_16U
     return cv2.add(frame, cv2.merge([detail.astype(np.float32)] * 3), dtype=depth)
 
@@ -129,12 +160,16 @@ class StereoRenderer:
         self.state = cv2.medianBlur(self.state, 3)  # einzelne Ausreisser-Pixel entfernen
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
         shift = cv2.dilate(self.state, np.ones((5, 5), np.uint8))
+        if depth.people is not None:
+            blend = np.clip((people - 0.3) / 0.4, 0, 1)
+            shift = shift + (self.state - shift) * blend
         return shift[:, pad:-pad] * self.fade
 
     def render(self, frame: np.ndarray, depth: Depth) -> np.ndarray:
         """Liefert das fertige Top-Bottom-Bild: linkes Auge oben, rechtes unten."""
         shift = np.ascontiguousarray(self.refine(depth, frame), dtype=np.float32)
-        frame = sharpen(frame, self.sharpness)  # erst nach der Tiefe, einmal fuer beide Augen
+        frame = calm_motion(frame, depth)
+        frame = sharpen(frame, self.sharpness, _moving(depth, frame.shape))
         out = np.empty((self.height * 2, self.width, 3), frame.dtype)
         limit = float(np.iinfo(frame.dtype).max)
         _render_eye(frame, shift, out[:self.height], False, limit)
@@ -183,6 +218,8 @@ def _snap_edges(img, shift, near, far, old, trust, people, threshold, window, br
     stride = max(1, window // 4)
     for y in prange(height):
         for x in range(width):
+            if people[y, x] > 0.3:  # Personen sind schon fertig, weich und ruhig
+                continue
             span = near[y, x] - far[y, x]
             if span <= threshold:
                 out[y, x] = _settle(shift[y, x], old[y, x], trust[y, x], threshold)
@@ -209,8 +246,6 @@ def _snap_edges(img, shift, near, far, old, trust, people, threshold, window, br
             if trust[y, x] > 0:
                 level = (old[y, x] - far[y, x]) / span - 0.5
                 vote += 1.6 * trust[y, x] * min(max(level, -0.5), 0.5)
-            if people[y, x] > 0.5:  # Haare nicht wegen aehnlicher Farbe dem Hintergrund geben
-                vote = 1.0
             value = near[y, x] if vote > 0 else far[y, x]
             out[y, x] = _settle(value, old[y, x], trust[y, x], max(threshold, 0.4 * span))
     return out

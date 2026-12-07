@@ -133,6 +133,8 @@ ffmpeg -i video_3D_TB_8K.mp4 -vf scale=5760:5760:flags=lanczos -c:v hevc_nvenc -
 
 ## Grenzen
 
+- Alle erkannten Personen werden einzeln berechnet, auch in einer Menge. Sehr kleine (unter 2,5° hoch,
+  rund 40 m entfernt) und fast ganz verdeckte Personen behalten die normale Tiefe.
 - Die KI schätzt die Tiefe. Glas, Spiegelungen, Haare und feine Äste können Fehler zeigen.
 - Verdeckte Bereiche werden durch leichtes Dehnen des Hintergrunds daneben gefüllt, nicht neu erfunden.
 - 10-Bit-Quellen bleiben nur mit H.265 in 10 Bit.
