@@ -34,6 +34,7 @@ MAX_BITRATE_MBPS = 150
 
 import argparse
 import ctypes
+import os
 import queue
 import shutil
 import sys
@@ -158,7 +159,7 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
     encoder = choose_encoder(codec, width, height * 2, info.ten_bit)
     print(f"Encoder: {encoder}, {BITRATE_MBPS} Mbit/s", flush=True)
     target = output_path(source, width, height, bool(seconds))
-    partial = target.with_name(target.stem + ".unfertig.mp4")
+    partial = target.with_name(f"{target.stem}.unfertig-{os.getpid()}.mp4")
 
     estimator = DepthEstimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
     renderer = StereoRenderer(
@@ -190,6 +191,9 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
             raise ConvertError("Aus dem Video konnte kein Bild gelesen werden.")
         writer.finish()
         inject_360_top_bottom(partial)
+        result = probe(partial)
+        if (result.width, result.height) != (width, height * 2) or abs(result.frames - done) > 1:
+            raise ConvertError("Das fertige Video ist beschaedigt. Bitte erneut starten.")
         partial.rename(target)
         return target
     finally:
