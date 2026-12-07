@@ -55,8 +55,11 @@ def _fit(x: np.ndarray, y: np.ndarray):
     return (a, b) if a > 0 and np.median(error) < 0.2 * spread + 0.003 else None
 
 
-def add_thin_objects(model, frame: np.ndarray, near: np.ndarray) -> np.ndarray:
-    """Ergaenzt die Tiefenkarte near (Augenhoehe / Entfernung) um duenne Gegenstaende."""
+def add_thin_objects(model, frame: np.ndarray, near: np.ndarray):
+    """Ergaenzt die Tiefenkarte near (Augenhoehe / Entfernung) um duenne Gegenstaende.
+
+    Liefert die Tiefe und eine Karte (0..1) der fertig berechneten Lampenteile.
+    """
     if frame.dtype == np.uint16:
         frame = (frame >> 8).astype(np.uint8)
     width = round(SIZE / math.degrees(FOV) * 360)
@@ -86,18 +89,14 @@ def add_thin_objects(model, frame: np.ndarray, near: np.ndarray) -> np.ndarray:
     value = value / np.maximum(found, 1e-6)
     mask = _plausible(found / total > 0.4, near, value)
     result = np.where(mask, np.maximum(near, value), near).astype(np.float32)
-    return _straighten(result, near, mask, cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA))
+    ceiling = _ceiling(near)
+    result, rods = _straighten(result, near, mask, cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA))
+    return _hanging_bars(result, near, mask, frame, ceiling, rods)
 
 
-def _plausible(mask: np.ndarray, near: np.ndarray, value: np.ndarray) -> np.ndarray:
-    """Verwirft Bruchstuecke und alles, was flach an der Decke montiert ist (Schienen, Leisten).
-
-    Auch was in der normalen Tiefe schon zu erkennen ist, bleibt unveraendert.
-
-    Dort stimmt die Tiefe schon, ein stellenweises Anheben wuerde nur Knicke erzeugen.
-    Eine Decke erkennt man daran, dass sie nach oben hin gleichmaessig naeher kommt.
-    """
-    h, w = near.shape
+def _ceiling(near: np.ndarray) -> np.ndarray:
+    """Eine Decke erkennt man daran, dass sie nach oben hin gleichmaessig naeher kommt."""
+    h = near.shape[0]
     degree = h / 180
     smooth = cv2.blur(near, (round(3 * degree),) * 2)
     step = round(2 * degree)
@@ -105,6 +104,18 @@ def _plausible(mask: np.ndarray, near: np.ndarray, value: np.ndarray) -> np.ndar
     ceiling = rise > 0.08 * smooth + 1e-4
     ceiling[h // 2:] = False
     ceiling[:round(52 * degree)] = True  # steil oben ist die Tiefe nur fortgesetzt
+    return ceiling
+
+
+def _plausible(mask: np.ndarray, near: np.ndarray, value: np.ndarray) -> np.ndarray:
+    """Verwirft Bruchstuecke und alles, was flach an der Decke montiert ist (Schienen, Leisten).
+
+    Dort stimmt die Tiefe schon, ein stellenweises Anheben wuerde nur Knicke erzeugen.
+    Auch was in der normalen Tiefe schon zu erkennen ist, bleibt unveraendert.
+    """
+    h, w = near.shape
+    degree = h / 180
+    ceiling = _ceiling(near)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
     size = np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT])
     on_ceiling = np.bincount(labels.ravel(), ceiling.ravel(), len(stats)) / stats[:, cv2.CC_STAT_AREA]
@@ -143,7 +154,7 @@ def _collect(yaw, pitch, depth, thin, total, value, found) -> None:
     value[grid] += part * cv2.remap(depth.astype(np.float32), x, y, cv2.INTER_LINEAR)
 
 
-def _straighten(result, near, mask, image) -> np.ndarray:
+def _straighten(result, near, mask, image):
     """Gibt senkrechten Stangen von oben bis unten dieselbe Tiefe.
 
     Senkrechte Linien stehen im 360-Grad-Bild exakt senkrecht, also genuegt eine Suche je
@@ -157,7 +168,7 @@ def _straighten(result, near, mask, image) -> np.ndarray:
     long_runs = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((round(3 * degree), 1), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(long_runs)
     image = image.astype(np.float32)
-    out = result.copy()
+    out, rods = result.copy(), []
     for k in range(1, count):
         left, top, wide, tall = stats[k][:4]
         if wide > 1.5 * THIN * degree:
@@ -171,12 +182,14 @@ def _straighten(result, near, mask, image) -> np.ndarray:
         attached = [(y, float(near[y, middle])) for y in ends if 0.95 * depth < near[y, middle] < 1.6 * depth]
         if attached:
             depth = min((value for _, value in attached), key=lambda value: abs(value - depth))
+        rods.append((middle, min([top, *(y for y, _ in attached)]),
+                     max([top + tall, *(y + 1 for y, _ in attached)]), wide, depth))
         for y, _ in attached:
             rows = slice(y, top) if y < top else slice(top + tall, y + 1)
             out[rows, left:left + wide] = np.maximum(out[rows, left:left + wide], depth)
         area = out[top:top + tall, left:left + wide]
         area[part] = np.maximum(near[top:top + tall, left:left + wide][part], depth)
-    return out
+    return out, rods
 
 
 def _follow(image, color, x, y, step, limit, side) -> int:
@@ -190,3 +203,175 @@ def _follow(image, color, x, y, step, limit, side) -> int:
             break
         y += step
     return y - step
+
+
+def _hanging_bars(result, near, mask, frame, ceiling, rods):
+    """Berechnet haengende Balkenleuchten als Ganzes: Balken, Stangen und feine Seile.
+
+    Der Balken ist eine Gerade im Raum. Fuer sie gilt 1/Entfernung = A*cos(w) + B*sin(w)
+    (w = Blickrichtung), festgelegt durch die Deckenpunkte seiner Aufhaengungen.
+    """
+    h, w = near.shape
+    degree = h / 180
+    solid = np.zeros_like(near)
+    small = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    for k in range(1, count):
+        left, top, wide, tall = stats[k][:4]
+        part = labels[top:top + tall, left:left + wide] == k
+        # Balken: lang und flach; haengende Stangen im selben Stueck zaehlen nicht zur Hoehe
+        center = _bar_rows(part)
+        if wide < 4 * degree or center is None:
+            continue
+        spans = _trace_bar(small, left, top, wide, center, round(THIN * degree))
+        if len(spans) < 4 * degree:
+            continue
+        first, last = min(spans), max(spans)
+        # Nur Stangen, die vom Balken bis zu einer Decke reichen
+        holding = [rod for rod in rods if rod[0] in spans and abs(rod[2] - spans[rod[0]][0]) < degree
+                   and ceiling[rod[1], rod[0]]]
+        supports = [(x, depth) for x, _, _, _, depth in holding]
+        wires = _find_wires(frame, near, ceiling, spans, [x for x, _ in supports])
+        supports += [(x, depth) for x, _, depth in wires]
+        if not supports:
+            continue  # haengt an nichts Erkennbarem: lieber unveraendert lassen
+
+        angle = lambda x: (np.asarray(x) - (first + last) / 2) / w * 2 * math.pi
+        own = [(x, float(result[sum(spans[x]) // 2, x % w])) for x in range(left, left + wide) if x in spans]
+        typical = np.median([depth for _, depth in own])
+        supports = [(x, depth) for x, depth in supports if 0.6 * typical < depth < 1.7 * typical]
+        if not supports:
+            continue
+        wide_apart = max(x for x, _ in supports) - min(x for x, _ in supports) > 0.3 * (last - first)
+        if wide_apart:
+            xs, ys = np.array([x for x, _ in supports]), np.array([depth for _, depth in supports])
+            system = np.stack([np.cos(angle(xs)), np.sin(angle(xs))], axis=1)
+            a, b = np.linalg.lstsq(system, ys, rcond=None)[0]
+        else:  # nur eine Aufhaengung: Balken quer zur Blickrichtung auf ihrer Tiefe
+            a, b = supports[0][1] / math.cos(angle(supports[0][0])), 0.0
+        margin = max(1, round(0.1 * degree))
+        for x, (y0, y1) in spans.items():
+            depth = float(a * np.cos(angle(x)) + b * np.sin(angle(x)))
+            _fill(result, near, solid, x, x + 1, y0 - 2 * margin, y1 + margin, depth)
+        for x, rod_top, _, rod_wide, depth in holding:
+            half = rod_wide // 2 + margin
+            _fill(result, near, solid, x - half, x + half + 1, rod_top, spans[x][0], depth)
+        for x, wire_top, depth in wires:
+            _fill(result, near, solid, x - margin, x + margin + 1, wire_top, spans[x][0], depth)
+    return result, cv2.GaussianBlur(solid, (3, 3), 0)
+
+
+def _fill(result, near, solid, x0, x1, y0, y1, depth) -> None:
+    cols = np.arange(x0, x1) % near.shape[1]
+    y0, y1 = max(0, int(y0)), int(y1)
+    result[y0:y1, cols] = np.maximum(near[y0:y1, cols], depth)
+    solid[y0:y1, cols] = 1
+
+
+def _bar_rows(part: np.ndarray):
+    """Mittlere Zeile des Balkens je Spalte (als Gerade) oder None, wenn es keiner ist."""
+    columns = np.flatnonzero(part.any(axis=0))
+    if len(columns) < 8:
+        return None
+    heights = part.sum(axis=0)[columns]
+    usual = heights <= 2 * np.median(heights)
+    columns = columns[usual]
+    rows = np.array([np.median(np.flatnonzero(part[:, x])) for x in columns])
+    if np.median(heights) * 4 > part.shape[1]:
+        return None
+    slope, start = np.polyfit(columns, rows, 1)
+    if abs(slope) > 0.35 or np.median(np.abs(rows - slope * columns - start)) > 2 + 0.01 * part.shape[1]:
+        return None
+    return lambda x: slope * x + start
+
+
+def _trace_bar(image, left, top, wide, center, thick) -> dict:
+    """Verfolgt den Balken anhand seiner Farbe bis zu beiden Enden: Spalte -> (oben, unten)."""
+    h, w = image.shape[:2]
+    columns = range(left + wide // 4, left + wide * 3 // 4)
+    color = np.median([image[min(h - 1, round(top + center(x - left))), x % w] for x in columns], axis=0)
+
+    def span(x, guess):
+        same = np.abs(image[max(0, guess - 2 * thick):guess + 2 * thick + 1, x % w] - color).max(axis=1) < 40
+        offset = guess - max(0, guess - 2 * thick)
+        near_guess = [i for i in np.flatnonzero(same) if abs(i - offset) <= max(3, thick // 4)]
+        if not near_guess:
+            return None
+        i = j = min(near_guess, key=lambda i: abs(i - offset))
+        while i > 0 and same[i - 1]:
+            i -= 1
+        while j < len(same) - 1 and same[j + 1]:
+            j += 1
+        if j - i + 1 > thick:
+            return None
+        return guess - offset + i, guess - offset + j + 1
+
+    spans = {}
+    begin = left + wide // 2
+    for step in (1, -1):
+        x, guess, missing = begin, round(top + center(begin - left)), 0
+        while missing < 3 and len(spans) < w // 3:
+            found = span(x, guess)
+            if found is None:
+                missing += 1
+            else:
+                missing, spans[x] = 0, found
+                guess = sum(found) // 2
+            x += step
+    return spans
+
+
+def _find_wires(frame, near, ceiling, spans, known) -> list:
+    """Sucht haarfeine senkrechte Seile vom Balken hinauf zur Decke, im vollen Originalbild.
+
+    Entscheidend ist der Abschnitt vor der Decke: Dort ist der Hintergrund ruhig, und
+    Fugen oder Muster der Wand koennen nicht mit einem Seil verwechselt werden.
+    """
+    h, w = near.shape
+    scale = frame.shape[1] / w
+    degree = h / 180
+    first, last = min(spans), max(spans)
+    cols = np.arange(int(first * scale), int(last * scale))
+    bottom = min(y for y, _ in spans.values())
+    top = max(0, int(bottom - 25 * degree))
+    strip = frame[int(top * scale):int(bottom * scale)][:, np.arange(cols[0] - 12, cols[-1] + 13) % frame.shape[1]]
+    peak = np.iinfo(frame.dtype).max
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).astype(np.float32) * (255 / peak)
+    sides = np.minimum(np.roll(gray, 5, 1), np.roll(gray, -5, 1)), np.maximum(np.roll(gray, 5, 1), np.roll(gray, -5, 1))
+    # dunkler bzw. heller als BEIDE Seiten; senkrecht gemittelt gegen Rauschen
+    lines = [cv2.blur(np.clip(diff, -12, 12), (1, 9)) for diff in (sides[0] - gray, gray - sides[1])]
+    wires = []
+    for line in lines:
+        line = line[:, 12:-12]
+        strong = np.zeros(line.shape[1])
+        ends = np.zeros(line.shape[1], int)
+        for i in range(line.shape[1]):
+            x = int(cols[i] / scale)
+            rows = np.flatnonzero(ceiling[top:bottom, x % w])
+            if not len(rows):
+                continue
+            edge = int((rows[-1] + 1) * scale)          # unterer Rand der Decke
+            hits = line[:min(edge, len(line)), i] > 3
+            last_hit = np.flatnonzero(hits)
+            if not len(last_hit) or len(hits) - last_hit[-1] > 4 * degree * scale:
+                continue
+            hits = hits[:last_hit[-1] + 1]              # Schattenkante Decke/Wand ueberspringen
+            y, misses, allowed = len(hits) - 1, 0, int(0.8 * degree * scale)
+            while y >= 0 and misses <= allowed:         # nach oben bis zur Befestigung
+                misses = 0 if hits[y] else misses + 1
+                y -= 1
+            ends[i] = y + misses + 1
+            length = len(hits) - ends[i]
+            if length > 1.2 * degree * scale and ends[i] > 2 and hits[ends[i]:].mean() > 0.75:
+                wall = line[edge:, i]
+                strong[i] = hits[ends[i]:].mean() + (np.mean(wall) if len(wall) else 0)
+        while strong.max(initial=0) > 0:
+            i = int(np.argmax(strong))
+            x = int(round(cols[i] / scale))
+            wall_ok = strong[i] > 0.75
+            strong[max(0, i - int(degree * scale)):i + int(degree * scale)] = 0
+            if wall_ok and x in spans and all(abs(x - other) > degree for other in known):
+                wire_top = top + int(ends[i] / scale)
+                wires.append((x, wire_top, float(near[wire_top, x % w])))
+                known = [*known, x]
+    return wires

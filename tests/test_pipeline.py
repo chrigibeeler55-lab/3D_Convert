@@ -192,27 +192,32 @@ def test_person_gets_head_back_and_poster_is_ignored():
     assert (people(np.zeros((1000, 2000, 3), np.uint8), flat)[0] == flat).all()
 
 
-def test_hanging_lamp_rod_gets_constant_depth():
-    """Raum mit Decke und Rueckwand; die Stange fehlt im Panorama, nur der Zoom sieht sie."""
+def test_hanging_lamp_rod_bar_and_hairline_wire():
+    """Raum mit Decke und Rueckwand. Die Lampe fehlt im Panorama; der Zoom sieht nur die
+    Stange und einen Teil des Balkens, das Seil (1 Pixel) gar nicht."""
     h, w = 1000, 2000
     lat = (0.5 - (np.arange(h) + 0.5) / h) * math.pi
     wall = np.maximum(np.maximum(0.08, 0.4 * np.tan(np.clip(lat, 0, 1.3))), np.tan(np.clip(-lat, 0, 1.3)))
     near = np.repeat(wall[:, None], w, axis=1).astype(np.float32)
-    frame = np.full((h, w, 3), 230, np.uint8)
     attach = int(np.argmin(np.abs(lat - math.atan(0.15 / 0.4))))
-    frame[attach:510, 1000:1005] = 20
+    frame = np.full((2 * h, 2 * w, 3), 200, np.uint8)
+    frame[2 * attach:980, 2000:2010] = 20    # Stange
+    frame[2 * attach:980, 2201] = 185        # Seil, kaum sichtbar
+    frame[980:992, 1900:2210] = 255          # Balken
     truth = near.copy()
-    truth[attach:510, 1000:1005] = 0.15
+    truth[attach:490, 1000:1005] = truth[490:496, 955:1060] = 0.15
     tiles = iter(list(details._tiles()))
 
     def zoomed(crop):
         lon, latitude, scale = details._rays(*next(tiles))
         return details._sample(truth, lon, latitude) / scale * 7
 
-    result = details.add_thin_objects(zoomed, frame, near)
-    assert result[attach + 5:500, 1002] == pytest.approx(0.15, abs=0.012)
-    assert np.ptp(result[attach + 12:500, 1002]) < 0.005
-    assert (result[:, 1100:] == near[:, 1100:]).all()
+    result, solid = details.add_thin_objects(zoomed, frame, near)
+    assert result[attach + 5:490, 1002] == pytest.approx(0.15, abs=0.01)   # Stange gerade
+    assert result[493, 952:1103] == pytest.approx(0.15, abs=0.01)          # Balken bis zu den Enden
+    assert result[attach + 5:490, 1100] == pytest.approx(0.15, abs=0.01)   # Seil
+    assert solid[450, 1100] > 0.9
+    assert (result[:, 1200:] == near[:, 1200:]).all()
 
 
 def test_frame_rate_prefers_clean_nominal_value():

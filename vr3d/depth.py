@@ -190,9 +190,9 @@ class DepthEstimator:
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         if self.prev_gray is not None and self._is_cut(gray):
             self.reset()
-        depth = self._normalize(depth)
+        depth, lamps = self._normalize(depth), None
         if self.details:
-            depth = add_thin_objects(self.model, frame, depth)
+            depth, lamps = add_thin_objects(self.model, frame, depth)
         motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:
             depth, motion, trust = self._smooth(depth, gray)
@@ -200,6 +200,8 @@ class DepthEstimator:
         solid = None
         if self.people:
             depth, solid = self.people(frame, depth, motion, trust)
+        if lamps is not None:
+            solid = lamps if solid is None else np.maximum(solid, lamps)
         return Depth(depth, motion, trust, solid)
 
     def _is_cut(self, gray: np.ndarray) -> bool:
