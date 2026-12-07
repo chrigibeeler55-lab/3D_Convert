@@ -74,9 +74,23 @@ def test_views_give_vertical_objects_constant_depth_without_seam():
     assert floor.std() / floor.mean() < 0.05 and abs(floor[0] - floor[-1]) / floor.mean() < 0.02
 
 
+def test_ground_is_flat_and_at_eye_height():
+    """Boden mit Massstab und Versatz der KI plus Hindernisse: geeicht muss tan(w) herauskommen."""
+    estimator = DepthEstimator(None, 224, 0)
+    h, w = estimator.views.height, estimator.views.width
+    angle = (np.arange(h) + 0.5) / h * math.pi - math.pi / 2
+    raw = np.repeat(np.where(angle > 0, 5 * np.tan(np.clip(angle, 0, 1.3)) + 0.2, 0)[:, None], w, axis=1)
+    raw[h // 2 - 20:h * 2 // 3, :w // 5] = 4.0
+    near = estimator._normalize(raw.astype(np.float32))
+    for degrees in (10, 15, 30, 44):
+        row = int((90 + degrees) / 180 * h)
+        assert near[row, w // 2] == pytest.approx(math.tan(angle[row]), rel=0.05)
+    assert near[h // 4, 0] == 0
+
+
 def test_poles_untouched():
     img = np.random.default_rng(2).integers(0, 255, (256, 512, 3), np.uint8)
-    renderer = StereoRenderer(512, 256, ipd_mm=64, near_m=0.3, factor=1, fade_start=50,
+    renderer = StereoRenderer(512, 256, ipd_mm=64, eye_height=0.3, factor=1, fade_start=50,
                               fade_end=80)
     out = renderer.render(img, Depth(np.ones((64, 128), np.float32)))
     for rows in (slice(0, 14), slice(-14, None)):

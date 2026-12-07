@@ -11,15 +11,15 @@ from __future__ import annotations
 
 # --- 3D-Effekt ---
 IPD_MM = 64.0             # Augenabstand in Millimetern
-PARALLAX_FACTOR = 2.0     # Staerke fuer Entferntes: 1.0 = natuerlich, 2.0 = kraeftig
-EYE_HEIGHT_M = 1.6        # Gefuehlte Augenhoehe ueber dem Boden; groesser = Boden weiter weg
-MAX_PARALLAX_DEG = 4.0    # Obergrenze fuer sehr nahe Objekte (Augenkomfort)
-POLE_FADE_START = 45.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
-POLE_FADE_END = 75.0      # ... und ist hier komplett aus
+PARALLAX_FACTOR = 1.0     # 1.0 = natuerlich; mehr = staerker, aber der Boden rueckt naeher
+EYE_HEIGHT_M = 1.5        # Gefuehlte Augenhoehe ueber dem Boden; groesser = Boden weiter weg
+MAX_PARALLAX_DEG = 3.5    # Obergrenze fuer sehr nahe Objekte (Augenkomfort)
+POLE_FADE_START = 60.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
+POLE_FADE_END = 85.0      # ... und ist hier komplett aus
 
 # --- KI-Tiefe ---
 DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"  # oder ...-Base-hf / ...-Large-hf
-DEPTH_DETAIL = 518        # Breite jeder der 6 KI-Ansichten: 518 = normal, 756 = feiner, langsamer
+DEPTH_DETAIL = 756        # Breite jeder der 6 KI-Ansichten: 518 = schnell, 756 = fein, 1022 = sehr fein
 TEMPORAL_SMOOTHING = 0.85 # 0 = aus, 0.85 = normal, 0.93 = sehr ruhig
 
 # --- Schaerfe ---
@@ -163,7 +163,7 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
 
     estimator = DepthEstimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
     renderer = StereoRenderer(
-        info.width, info.height, ipd_mm=IPD_MM, near_m=EYE_HEIGHT_M, factor=PARALLAX_FACTOR,
+        info.width, info.height, ipd_mm=IPD_MM, eye_height=EYE_HEIGHT_M, factor=PARALLAX_FACTOR,
         fade_start=POLE_FADE_START, fade_end=POLE_FADE_END,
         sharpness=SHARPNESS, max_degrees=MAX_PARALLAX_DEG)
 

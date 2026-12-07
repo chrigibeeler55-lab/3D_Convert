@@ -14,9 +14,9 @@ from numba import njit, prange
 from .depth import Depth, wrap_pad
 
 
-def max_shift_px(width: int, ipd_mm: float, near_m: float) -> float:
-    """Groesste Verschiebung pro Auge in Pixeln (fuer das naechste Objekt)."""
-    angle = math.atan(ipd_mm / 2000.0 / near_m)
+def shift_px(width: int, ipd_mm: float, distance_m: float) -> float:
+    """Verschiebung pro Auge in Pixeln fuer ein Objekt in dieser Entfernung."""
+    angle = math.atan(ipd_mm / 2000.0 / distance_m)
     return angle / (2 * math.pi) * width
 
 
@@ -45,32 +45,39 @@ def sharpen(frame: np.ndarray, amount: float) -> np.ndarray:
     """Hebt feine Details an (Unscharf-Maske), auch ueber die 360-Grad-Naht hinweg."""
     if amount <= 0:
         return frame
-    padded = wrap_pad(frame, 8)
-    blurred = cv2.GaussianBlur(padded, (0, 0), 1.0)
-    return np.ascontiguousarray(cv2.addWeighted(padded, 1 + amount, blurred, -amount, 0)[:, 8:-8])
+    top = float(np.iinfo(frame.dtype).max)
+    gray = wrap_pad(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), 8).astype(np.float32)
+    detail = (gray - cv2.GaussianBlur(gray, (0, 0), 1.0))[:, 8:-8]
+    # Nur Helligkeit, und erst oberhalb des Kompressionsrauschens: sonst flimmert es.
+    noise = 2.5 / 255 * top
+    detail = amount * np.sign(detail) * np.maximum(np.abs(detail) - noise, 0)
+    depth = cv2.CV_8U if frame.dtype == np.uint8 else cv2.CV_16U
+    return cv2.add(frame, cv2.merge([detail.astype(np.float32)] * 3), dtype=depth)
 
 
 class StereoRenderer:
-    def __init__(self, width, height, *, ipd_mm, near_m, factor, fade_start, fade_end,
+    def __init__(self, width, height, *, ipd_mm, eye_height, factor, fade_start, fade_end,
                  sharpness=0.0, max_degrees=90.0):
         self.width, self.height = width, height
-        self.natural, self.factor = max_shift_px(width, ipd_mm, near_m), factor
-        self.boost_range = 0.8 / 2 / 360 * width  # Verstaerkung klingt ab ~0.8 Grad Parallaxe ab
+        self.unit = factor * shift_px(width, ipd_mm, eye_height)
         self.state = self.trust_off = None
         self.fade = pole_fade(height, fade_start, fade_end)
         self.sharpness = sharpness
         self.max_shift = max_degrees / 2 / 360 * width
 
     def _parallax(self, near: np.ndarray) -> np.ndarray:
-        """Naehe (0..1) -> Verschiebung in Pixeln.
+        """Naehe -> Verschiebung in Pixeln.
 
-        Entferntes wird um den Faktor verstaerkt, Nahes bleibt natuerlich. Wuerde man
-        alles gleich verstaerken, laege der Boden scheinbar auf Sitzhoehe.
+        Bewusst linear: Nur so bleiben ebene Flaechen eben. Eine Kurve, die Entferntes
+        staerker anhebt, laesst den Boden rundum ansteigen.
         """
-        natural = np.clip(near, 0, 1) * self.natural
-        boosted = natural * (1 + (self.factor - 1) * np.exp(-natural / self.boost_range))
-        # Sehr Nahes weich begrenzen (Augenkomfort).
-        return (self.max_shift * np.tanh(boosted / self.max_shift)).astype(np.float32)
+        latitude = (0.5 - (np.arange(near.shape[0]) + 0.5) / near.shape[0]) * math.pi
+        cos = np.maximum(np.cos(latitude), 0.05)[:, None]
+        visible = near * self.unit * cos  # so gross sieht das Auge die Verschiebung
+        knee = 0.7 * self.max_shift       # erst darueber weich begrenzen (Augenkomfort)
+        rest = self.max_shift - knee
+        limited = knee + rest * np.tanh((visible - knee) / rest)
+        return (np.where(visible > knee, limited, visible) / cos).astype(np.float32)
 
     def _previous_shift(self, depth: Depth, pad: int):
         """Verschiebungen des letzten Bilds, der Bewegung im Bild nachgefuehrt."""
@@ -85,6 +92,16 @@ class StereoRenderer:
         y = motion[..., 1] * (self.height / depth.near.shape[0]) + np.arange(size[1], dtype=np.float32)[:, None]
         return cv2.remap(self.state, x, y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE), trust
 
+    def _thin_details(self, frame: np.ndarray) -> np.ndarray:
+        """Schmale Strukturen im Bild, z. B. Dachspitzen, Antennen und Masten."""
+        size = max(5, round(17 * self.width / 3840))
+        rows = self.height * 11 // 20  # nur oberhalb und knapp unter dem Horizont
+        part = frame[:rows] if frame.dtype == np.uint8 else (frame[:rows] >> 8).astype(np.uint8)
+        kernel = np.ones((1, size), np.uint8)
+        bright = cv2.morphologyEx(part, cv2.MORPH_TOPHAT, kernel)
+        dark = cv2.morphologyEx(part, cv2.MORPH_BLACKHAT, kernel)
+        return cv2.max(bright, dark).max(axis=2) > 22
+
     def refine(self, depth: Depth, frame: np.ndarray) -> np.ndarray:
         """Tiefe hochskalieren und an den Kanten des Originalbilds ausrichten."""
         # Auch hier mit Ueberlappung rechnen, damit die Naht hinten sauber bleibt.
@@ -95,15 +112,18 @@ class StereoRenderer:
         shift = cv2.resize(wrap_pad(self._parallax(depth.near), small_pad),
                            (self.width + 2 * pad, self.height), interpolation=cv2.INTER_LINEAR)
 
+        shift = _attach_spires(shift, self._thin_details(wrap_pad(frame, pad)), self.unit * 0.006)
+
         # Unschaerfe der hochskalierten Tiefe in Pixeln bestimmt die Breite der Kantenzone.
         reach = max(1, round(1.75 * self.width / small_width))
         kernel = np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)
         near, far = cv2.dilate(shift, kernel), cv2.erode(shift, kernel)
-        threshold = max(0.75, self.width / 3840)
+        threshold = max(0.5, 0.5 * self.width / 3840)
         brightness = 255.0 / np.iinfo(frame.dtype).max
         old, trust = self._previous_shift(depth, pad)
         self.state = _snap_edges(wrap_pad(frame, pad), shift, near, far, old, trust,
                                  threshold, 2 * reach, brightness)
+        self.state = cv2.medianBlur(self.state, 3)  # einzelne Ausreisser-Pixel entfernen
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
         shift = cv2.dilate(self.state, np.ones((5, 5), np.uint8))
         return shift[:, pad:-pad] * self.fade
@@ -117,6 +137,23 @@ class StereoRenderer:
         _render_eye(frame, shift, out[:self.height], False, limit)
         _render_eye(frame, shift, out[self.height:], True, limit)
         return out
+
+
+@njit(nogil=True, cache=True)
+def _attach_spires(shift, thin, sky):
+    """Feine Spitzen, die die KI fuer Himmel haelt, bekommen die Tiefe des Gebaeudes darunter."""
+    width = shift.shape[1]
+    for y in range(thin.shape[0] - 1, -1, -1):
+        for x in range(width):
+            if thin[y, x] and shift[y, x] < sky:
+                below = shift[y + 1, x]
+                if below < sky and x > 0:
+                    below = max(below, shift[y + 1, x - 1])
+                if below < sky and x + 1 < width:
+                    below = max(below, shift[y + 1, x + 1])
+                if below > shift[y, x]:
+                    shift[y, x] = below
+    return shift
 
 
 @njit(nogil=True, cache=True)

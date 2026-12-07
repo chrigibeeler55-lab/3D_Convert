@@ -98,12 +98,12 @@ Deshalb immer das 8K-Original verwenden, nie eine Proxy-Datei.
 
 | Einstellung | Wirkung |
 |---|---|
-| `PARALLAX_FACTOR` | 3D-Stärke für Entferntes: 1.0 natürlich, 2.0 kräftig (Standard) |
+| `PARALLAX_FACTOR` | 3D-Stärke: 1.0 natürlich; mehr = stärker, aber der Boden rückt näher |
 | `SHARPNESS` | Schärfung: 0 = Original, 0.3 = Standard, 0.6 = stark (kann flimmern) |
 | `IPD_MM` | Augenabstand |
 | `EYE_HEIGHT_M` | gefühlte Augenhöhe; grösser = Boden weiter weg |
 | `TEMPORAL_SMOOTHING` | höher = weniger Flackern |
-| `DEPTH_DETAIL` | 756 für feinere Tiefe bei dünnen Objekten, langsamer |
+| `DEPTH_DETAIL` | KI-Auflösung: 518 schnell, 756 fein (Standard), 1022 sehr fein |
 | `MAX_PARALLAX_DEG` | Obergrenze für sehr nahe Objekte; kleiner = angenehmer |
 
 Das Standardmodell (Small) darf kommerziell genutzt werden (Apache 2.0). Die Modelle Base und
