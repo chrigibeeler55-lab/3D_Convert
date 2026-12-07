@@ -1,0 +1,123 @@
+"""Tests ohne KI-Download: python -m pytest tests"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import convert_3d
+from vr3d.depth import DepthEstimator, unwrap_blend, wrap_pad
+from vr3d.stereo import StereoRenderer, _render_eye
+from vr3d.video import ConvertError, find_tool
+
+
+def eyes(img, shift):
+    left, right = np.empty_like(img), np.empty_like(img)
+    _render_eye(img, shift.astype(np.float32), left, False, 255.0)
+    _render_eye(img, shift.astype(np.float32), right, True, 255.0)
+    return left, right
+
+
+def noise(h=8, w=400):
+    return np.random.default_rng(1).integers(0, 120, (h, w, 3), np.uint8)
+
+
+def test_zero_parallax_keeps_original():
+    img = noise()
+    left, right = eyes(img, np.zeros(img.shape[:2]))
+    assert (left == img).all() and (right == img).all()
+
+
+@pytest.mark.parametrize("x", [100, 390])  # 390: Objekt liegt auf der 360-Grad-Naht
+def test_near_object_moves_and_gap_is_background(x):
+    img, shift = noise(), np.zeros((8, 400))
+    columns = np.arange(x, x + 30) % 400
+    img[:, columns], shift[:, columns] = 255, 10
+    left, right = eyes(img, shift)
+    # Linkes Auge sieht Nahes weiter rechts, rechtes Auge weiter links.
+    for eye, offset in ((left, 10), (right, -10)):
+        white = (eye == 255).all(axis=(0, 2))
+        assert set(np.flatnonzero(white)) == set((columns + offset) % 400)  # kein Geisterbild
+
+
+def test_whole_ring_shift_wraps():
+    img = noise()
+    left, right = eyes(img, np.full((8, 400), 7.0))
+    assert (left == np.roll(img, 7, 1)).all() and (right == np.roll(img, -7, 1)).all()
+
+
+def test_seam_blend_removes_step():
+    pad = 40
+    ring = np.zeros((4, 300), np.float32)
+    padded = wrap_pad(ring, pad) + np.linspace(0, 1, 300 + 2 * pad, dtype=np.float32)
+    plain = padded[:, pad:-pad]
+    assert abs(plain[0, 0] - plain[0, -1]) > 0.7           # nur wegschneiden: Stufe
+    core = unwrap_blend(padded, pad)
+    assert abs(core[0, 0] - core[0, -1]) < 0.02            # gemischt: nahtlos
+
+
+def test_poles_untouched():
+    img = np.random.default_rng(2).integers(0, 255, (256, 512, 3), np.uint8)
+    renderer = StereoRenderer(512, 256, ipd_mm=64, near_m=0.3, factor=1, fade_start=50,
+                              fade_end=80, guide_radius=16, guide_eps=5e-4, guide_color=False)
+    out = renderer.render(img, np.ones((64, 128), np.float32))
+    for rows in (slice(0, 14), slice(-14, None)):
+        assert (out[:256][rows] == img[rows]).all() and (out[256:][rows] == img[rows]).all()
+    assert (out[128] != img[128]).any()
+
+
+def fake_model(bgr):
+    """Heller = naeher, plus Flackern zwischen den Frames."""
+    fake_model.calls += 1
+    flicker = np.random.default_rng(fake_model.calls).normal(0, 12, (bgr.shape[0] // 14, bgr.shape[1] // 14))
+    return bgr.mean(axis=2) + np.kron(flicker, np.ones((14, 14)))
+
+
+def test_smoothing_reduces_flicker():
+    frame = np.tile(np.linspace(0, 255, 256, dtype=np.uint8)[:, None, None], (1, 512, 3))
+
+    def flicker(smoothing):
+        fake_model.calls = 0
+        estimator = DepthEstimator(fake_model, 448, 0.15, smoothing)
+        maps = [estimator(frame) for _ in range(12)]
+        return np.mean([np.abs(a - b).mean() for a, b in zip(maps[4:], maps[5:])])
+
+    assert flicker(0.6) < 0.6 * flicker(0.0)
+
+
+@pytest.mark.parametrize("codec, pix_fmt, expected", [
+    ("h264", "yuv420p", ("h264", "yuv420p")),
+    ("h264", "yuv420p10le", ("h264", "yuv420p")),
+    ("h265", "yuv420p10le", ("hevc", "yuv420p10le")),
+])
+def test_full_conversion(tmp_path, codec, pix_fmt, expected):
+    source = tmp_path / "Mein Vidéo (1).mp4"
+    subprocess.run([find_tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1024x512:r=30000/1001",
+                    "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", "libx265", "-x265-params", "log-level=error",
+                    "-pix_fmt", pix_fmt, "-c:a", "aac", str(source)], check=True)
+    fake_model.calls, progress = 0, []
+    target = convert_3d.convert(source, fake_model, codec=codec, on_progress=lambda *p: progress.append(p))
+    assert target.name == "Mein Vidéo (1)_3D_TB_1024x1024.mp4"
+    assert progress[-1][0] == progress[-1][1]
+    data = json.loads(subprocess.check_output(
+        [find_tool("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(target)]))
+    [video] = data["streams"]  # genau eine Spur: kein Ton
+    assert (video["width"], video["height"]) == (1024, 1024)
+    assert (video["codec_name"], video["pix_fmt"]) == expected
+    assert video["nb_read_frames"] == "30" and video["r_frame_rate"] == "30000/1001"
+    side = {k: v for entry in video["side_data_list"] for k, v in entry.items()}
+    assert side["projection"] == "equirectangular" and side["type"] == "top and bottom"
+    assert len(list(tmp_path.iterdir())) == 2  # keine Reste
+
+
+def test_output_name_and_bad_input(tmp_path):
+    source = tmp_path / "a.mp4"
+    assert convert_3d.output_path(source, 7680, 3840, False).name == "a_3D_TB_8K.mp4"
+    (tmp_path / "a_3D_TB_8K.mp4").touch()
+    assert convert_3d.output_path(source, 7680, 3840, False).name == "a_3D_TB_8K_2.mp4"
+    with pytest.raises(ConvertError, match="Insta360 Studio"):
+        convert_3d.check_input(tmp_path / "x.insv")

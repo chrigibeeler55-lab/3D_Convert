@@ -1,0 +1,239 @@
+"""3D_Convert: 360-Grad-Mono-Video -> 360-Grad-3D-Video (Top-Bottom, 7680x7680).
+
+Normale Bedienung: Video auf das Starter-Skript ziehen (siehe README.md).
+Im Terminal:       python convert_3d.py video1.mp4 video2.mp4 [--test 5]
+"""
+from __future__ import annotations
+
+# =============================================================================
+#  EINSTELLUNGEN - hier anpassen
+# =============================================================================
+
+# --- 3D-Effekt ---
+IPD_MM = 64.0             # Augenabstand in Millimetern
+PARALLAX_FACTOR = 1.0     # Staerke: 0.5 = dezent, 1.0 = natuerlich, 1.5 = kraeftig
+NEAR_DISTANCE_M = 1.5     # Angenommene Entfernung des naechsten Objekts in Metern
+POLE_FADE_START = 50.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
+POLE_FADE_END = 80.0      # ... und ist hier komplett aus
+
+# --- KI-Tiefe ---
+DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"  # oder ...-Base-hf / ...-Large-hf
+DEPTH_WIDTH = 1536        # Breite der temporaeren KI-Kopie (1536 oder 2048)
+SEAM_PADDING = 0.15       # Ueberlappung an der 360-Grad-Naht (15 % je Seite)
+TEMPORAL_SMOOTHING = 0.6  # 0 = aus, 0.6 = normal, 0.8 = stark gegen Flackern
+
+# --- Kantenverfeinerung (Guided Filter mit 8K-Original) ---
+GUIDE_RADIUS = 16         # Suchradius in Pixeln (bei 8K)
+GUIDE_EPS = 0.0005        # kleiner = haelt sich strenger an Bildkanten
+GUIDE_COLOR = False       # True = Farbe statt Helligkeit als Fuehrung (genauer, langsamer)
+
+# --- Ausgabe (immer ohne Ton) ---
+CODEC = "h264"            # "h264" oder "h265" (fuer VR-Brillen in 8K, siehe README)
+BITRATE_MBPS = 120
+MAX_BITRATE_MBPS = 150
+
+# =============================================================================
+
+import argparse
+import ctypes
+import queue
+import shutil
+import sys
+import threading
+from pathlib import Path
+
+from tqdm import tqdm
+
+from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe
+
+VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm"}
+_END = object()
+
+
+class Cancelled(Exception):
+    """Der Benutzer hat abgebrochen."""
+
+
+def output_path(source: Path, width: int, height: int, test: bool) -> Path:
+    """Zielname neben dem Original. Vorhandene Dateien werden nie ueberschrieben."""
+    size = "8K" if width == 7680 else f"{width}x{height * 2}"
+    stem = f"{source.stem}{'_TEST' if test else ''}_3D_TB_{size}"
+    path, number = source.with_name(f"{stem}.mp4"), 2
+    while path.exists():
+        path, number = source.with_name(f"{stem}_{number}.mp4"), number + 1
+    return path
+
+
+def check_input(source: Path):
+    if source.suffix.lower() in {".insv", ".360"}:
+        raise ConvertError("Das ist eine Kamera-Rohdatei. Bitte zuerst in Insta360 Studio als "
+                           "360-Grad-Video (MP4, 7680x3840) exportieren.")
+    if source.suffix.lower() not in VIDEO_TYPES:
+        raise ConvertError(f"Dateityp {source.suffix or '(ohne Endung)'} wird nicht unterstuetzt.")
+    if not source.is_file():
+        raise ConvertError("Datei nicht gefunden.")
+    info = probe(source)
+    if info.width != info.height * 2:
+        raise ConvertError(f"{info.width}x{info.height} ist kein 360-Grad-Mono-Video. Erwartet wird "
+                           "ein Seitenverhaeltnis von 2:1, z. B. 7680x3840.")
+    return info
+
+
+def _stage(items, stop: threading.Event, work=None):
+    """Laesst einen Arbeitsschritt parallel in einem eigenen Thread laufen."""
+    buffer: queue.Queue = queue.Queue(maxsize=2)
+
+    def put(item) -> bool:
+        while not stop.is_set():
+            try:
+                buffer.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def run():
+        try:
+            for item in items:
+                if not put(work(item) if work else item):
+                    return
+            put(_END)
+        except BaseException as error:  # wird im Hauptthread erneut ausgeloest
+            put(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    while True:
+        try:
+            item = buffer.get(timeout=0.2)
+        except queue.Empty:
+            if stop.is_set():
+                return
+            continue
+        if item is _END:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
+
+
+def load_depth_model():
+    from vr3d.depth import DepthModel
+
+    print("Lade KI-Tiefenmodell (beim ersten Mal mit Download) ...", flush=True)
+    model = DepthModel(DEPTH_MODEL)
+    print(f"KI laeuft auf: {model.device}", flush=True)
+    if model.device == "cpu":
+        print("ACHTUNG: Keine Grafikkarte gefunden, die Berechnung wird sehr langsam.", flush=True)
+    return model
+
+
+def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | None = None,
+            on_progress=None, cancel: threading.Event | None = None) -> Path:
+    """Wandelt ein Video um und gibt den Pfad der fertigen Datei zurueck.
+
+    on_progress(fertige_frames, alle_frames, restsekunden) ist fuer das Fenster gedacht.
+    """
+    from vr3d.depth import DepthEstimator
+    from vr3d.metadata import inject_360_top_bottom
+    from vr3d.stereo import StereoRenderer
+
+    source = Path(source).resolve()
+    info = check_input(source)
+    if info.width != 7680:
+        print(f"Hinweis: Das Original hat {info.width}x{info.height}. Es wird nicht hochskaliert, "
+              f"das 3D-Video bekommt {info.width}x{info.height * 2}.", flush=True)
+    seconds = min(test_seconds, info.duration or test_seconds) if test_seconds else None
+    total = max(1, round(seconds * info.fps)) if seconds else info.frames
+
+    needed = total / float(info.fps) * MAX_BITRATE_MBPS / 8 * 1e6
+    if shutil.disk_usage(source.parent).free < needed:
+        raise ConvertError(f"Zu wenig Speicherplatz: Es werden bis zu {needed / 1e9:.1f} GB benoetigt.")
+
+    encoder = choose_encoder(codec, info.width, info.height * 2, info.ten_bit)
+    print(f"Encoder: {encoder}, {BITRATE_MBPS} Mbit/s", flush=True)
+    target = output_path(source, info.width, info.height, bool(seconds))
+    partial = target.with_name(target.stem + ".unfertig.mp4")
+
+    estimator = DepthEstimator(model, DEPTH_WIDTH, SEAM_PADDING, TEMPORAL_SMOOTHING)
+    renderer = StereoRenderer(
+        info.width, info.height, ipd_mm=IPD_MM, near_m=NEAR_DISTANCE_M, factor=PARALLAX_FACTOR,
+        fade_start=POLE_FADE_START, fade_end=POLE_FADE_END,
+        guide_radius=GUIDE_RADIUS, guide_eps=GUIDE_EPS, guide_color=GUIDE_COLOR)
+
+    stop = threading.Event()
+    reader = writer = None
+    try:
+        reader = Reader(source, info, seconds)
+        writer = Writer(partial, info, encoder, BITRATE_MBPS, MAX_BITRATE_MBPS)
+        # Lesen, KI, Stereo-Berechnung und Schreiben laufen gleichzeitig.
+        frames = _stage(reader, stop)
+        with_depth = _stage(frames, stop, lambda frame: (frame, estimator(frame)))
+        stereo = _stage(with_depth, stop, lambda pair: renderer.render(*pair))
+        done = 0
+        with tqdm(total=total, unit="Bild", desc=source.name[:30], smoothing=0.1) as bar:
+            for image in stereo:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled
+                writer.write(image)
+                done += 1
+                bar.update()
+                if on_progress:
+                    rate = bar.format_dict["rate"] or done / max(bar.format_dict["elapsed"], 1e-3)
+                    on_progress(done, total, max(0, total - done) / rate)
+        if not done:
+            raise ConvertError("Aus dem Video konnte kein Bild gelesen werden.")
+        writer.finish()
+        inject_360_top_bottom(partial)
+        partial.rename(target)
+        return target
+    finally:
+        stop.set()
+        for process in (reader, writer):
+            if process:
+                process.kill()
+        partial.unlink(missing_ok=True)
+
+
+def keep_awake(active: bool) -> None:
+    """Verhindert unter Windows, dass der PC waehrend der Berechnung einschlaeft."""
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if active else 0x80000000)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="360-Grad-Mono-Video in 3D Top-Bottom umwandeln")
+    parser.add_argument("videos", nargs="*", type=Path)
+    parser.add_argument("--test", type=float, metavar="SEKUNDEN", help="nur den Anfang umwandeln")
+    parser.add_argument("--codec", choices=["h264", "h265"], default=CODEC)
+    args = parser.parse_args()
+    if args.test is not None and args.test <= 0:
+        parser.error("--test braucht eine Zahl groesser als 0")
+    if not args.videos:
+        from gui import run_gui
+        run_gui()
+        return 0
+
+    failed, model = 0, None
+    keep_awake(True)
+    try:
+        for number, video in enumerate(args.videos, 1):
+            print(f"\n[{number}/{len(args.videos)}] {video.name}", flush=True)
+            try:
+                check_input(video)
+                model = model or load_depth_model()
+                target = convert(video, model, codec=args.codec, test_seconds=args.test)
+                print(f"Fertig: {target}", flush=True)
+            except KeyboardInterrupt:
+                print("\nAbgebrochen.")
+                return 1
+            except Exception as error:
+                failed += 1
+                print(f"FEHLER: {error}", flush=True)
+    finally:
+        keep_awake(False)
+    print(f"\n{len(args.videos) - failed} von {len(args.videos)} Videos erfolgreich.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
