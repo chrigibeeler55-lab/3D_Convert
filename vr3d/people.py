@@ -101,6 +101,7 @@ class Person:
     hits: int = 1
     missing: int = 0
     near: float | None = None
+    strength: float = 0.0  # weiches Ein- und Ausblenden statt eines Sprungs
 
 
 class People:
@@ -126,6 +127,9 @@ class People:
         if not active:
             return near, None
         result, solid = near.copy(), np.zeros_like(near)
+        for person in active:
+            step = 0.15 if person.missing < 3 else -0.25
+            person.strength = float(np.clip(person.strength + step, 0, 1))
         for person in reversed(active):  # kleine (ferne) zuerst, nahe liegen darueber
             self._draw(person, frame, near, result, solid)
         return result, solid
@@ -139,10 +143,10 @@ class People:
                 free.remove(match)
                 match.box, match.hits, match.missing = box, match.hits + 1, 0
             elif score > 0.4:
-                self.persons.append(Person(box, hits=2 if first else 1))
+                self.persons.append(Person(box, hits=2 if first else 1, strength=float(first)))
         for person in free:  # kurz nicht erkannt: Person trotzdem noch behalten
             person.missing += 1
-        self.persons = [p for p in self.persons if p.missing <= 4]
+        self.persons = [p for p in self.persons if p.missing <= 5]
 
     def _draw(self, person: Person, frame: np.ndarray, near: np.ndarray, result: np.ndarray, solid: np.ndarray) -> None:
         x, y, w, h = person.box
@@ -198,8 +202,8 @@ class People:
         zone = ((cols > x0 - 0.35 * (x1 - x0)) & (cols < x1 + 0.35 * (x1 - x0))
                 & (rows > y0 - 0.12 * (y1 - y0)) & (gap > 0.15 * contrast))
         halo = zone & ~mask & (depth < behind + 0.3 * gap) & (here > here_behind + 0.1 * (person.near - here_behind))
-        _paste(result, region, np.where(mask, shape, here_behind), mask | halo)
-        _paste(solid, region, np.ones_like(depth), mask)
+        _paste(result, region, np.where(mask, shape, here_behind), (mask | halo) * person.strength)
+        _paste(solid, region, np.ones_like(depth), mask * person.strength)
 
 
 def _cut(img: np.ndarray, region, size) -> np.ndarray:
@@ -219,7 +223,7 @@ def _cut(img: np.ndarray, region, size) -> np.ndarray:
 
 
 def _paste(target: np.ndarray, region, value: np.ndarray, mask: np.ndarray) -> None:
-    """Traegt die Werte innerhalb der Maske in das Panorama ein."""
+    """Blendet die Werte entsprechend der Maske (0..1) in das Panorama ein."""
     height, width = target.shape
     left, top, w, h = region
     xs = np.arange(int(np.ceil(left / 360 * width)), int((left + w) / 360 * width))
