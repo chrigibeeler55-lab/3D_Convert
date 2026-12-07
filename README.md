@@ -76,11 +76,24 @@ Standard ist H.264. Das Format endet offiziell aber bei rund 35,6 Millionen Pixe
 
 Umschalten im Fenster oder dauerhaft mit `CODEC = "h265"` in `convert_3d.py`.
 
+## Schärfe in der Brille
+
+Entscheidend ist die Auflösung der Quelle. Die Quest 3 zeigt etwa 25 Pixel pro Grad:
+
+| Quelle | Pixel pro Grad |
+|---|---|
+| 3840 breit (4K, Proxy) | 10,7 |
+| 5760 breit | 16 |
+| 7680 breit (8K) | 21,3 |
+
+Deshalb immer das 8K-Original verwenden, nie eine Proxy-Datei.
+
 ## Wichtigste Einstellungen
 
 | Einstellung | Wirkung |
 |---|---|
-| `PARALLAX_FACTOR` | 3D-Stärke: 0.5 dezent, 1.0 natürlich, 2.0 kräftig (für weite Aussenaufnahmen) |
+| `PARALLAX_FACTOR` | 3D-Stärke: 0.5 dezent, 1.0 natürlich, 2.0 kräftig (Standard) |
+| `SHARPNESS` | Schärfung: 0 = Original, 0.5 = Standard, 1.0 = stark |
 | `IPD_MM` | Augenabstand |
 | `NEAR_DISTANCE_M` | Entfernung des nächsten Objekts, draussen meist die Kamerahöhe über dem Boden; kleiner = mehr 3D |
 | `TEMPORAL_SMOOTHING` | höher = weniger Flackern |

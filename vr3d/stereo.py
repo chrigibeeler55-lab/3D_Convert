@@ -1,7 +1,7 @@
 """Tiefenkarte auf 8K verfeinern und daraus linkes/rechtes Auge berechnen (DIBR).
 
 Das Originalbild wird hier nie skaliert. Pixel werden nur waagrecht verschoben;
-Bereiche ohne Parallaxe (Pole, weit entfernte Objekte) bleiben bitgenau erhalten.
+Bereiche ohne Parallaxe (Pole, weit entfernte Objekte) bleiben (bei SHARPNESS = 0) bitgenau erhalten.
 """
 from __future__ import annotations
 
@@ -27,15 +27,39 @@ def pole_fade(height: int, start_deg: float, end_deg: float) -> np.ndarray:
     return (t * t * (3 - 2 * t)).astype(np.float32)[:, None]
 
 
+TAPS, PHASES = 8, 1024
+
+
+def _lanczos_table() -> np.ndarray:
+    """Filtergewichte fuer 1/1024-Pixel-Schritte."""
+    distance = np.arange(TAPS)[None] - (TAPS // 2 - 1) - np.arange(PHASES + 1)[:, None] / PHASES
+    table = np.sinc(distance) * np.sinc(distance / (TAPS // 2))
+    table[np.abs(table) < 1e-12] = 0
+    return (table / table.sum(axis=1, keepdims=True)).astype(np.float64)
+
+
+_LANCZOS = _lanczos_table()
+
+
+def sharpen(frame: np.ndarray, amount: float) -> np.ndarray:
+    """Hebt feine Details an (Unscharf-Maske), auch ueber die 360-Grad-Naht hinweg."""
+    if amount <= 0:
+        return frame
+    padded = wrap_pad(frame, 8)
+    blurred = cv2.GaussianBlur(padded, (0, 0), 1.0)
+    return np.ascontiguousarray(cv2.addWeighted(padded, 1 + amount, blurred, -amount, 0)[:, 8:-8])
+
+
 class StereoRenderer:
     def __init__(self, width, height, *, ipd_mm, near_m, factor, fade_start, fade_end,
-                 guide_radius, guide_eps, guide_color):
+                 guide_radius, guide_eps, guide_color, sharpness=0.0):
         self.width, self.height = width, height
         self.shift = max_shift_px(width, ipd_mm, near_m, factor)
         self.fade = pole_fade(height, fade_start, fade_end)
         self.radius = max(1, round(guide_radius * width / 7680))
         self.eps = guide_eps * 255.0 ** 2
         self.guide_color = guide_color
+        self.sharpness = sharpness
 
     def refine(self, depth: np.ndarray, frame: np.ndarray) -> np.ndarray:
         """Tiefe hochskalieren und an den Kanten des 8K-Originals ausrichten."""
@@ -62,6 +86,7 @@ class StereoRenderer:
     def render(self, frame: np.ndarray, depth: np.ndarray) -> np.ndarray:
         """Liefert das fertige Top-Bottom-Bild: linkes Auge oben, rechtes unten."""
         shift = np.ascontiguousarray(self.refine(depth, frame), dtype=np.float32)
+        frame = sharpen(frame, self.sharpness)  # erst nach der Tiefe, einmal fuer beide Augen
         out = np.empty((self.height * 2, self.width, 3), frame.dtype)
         limit = float(np.iinfo(frame.dtype).max)
         _render_eye(frame, shift, out[:self.height], False, limit)
@@ -78,7 +103,7 @@ def _render_eye(img, shift, out, mirrored, limit):
 
       1. Vorwaerts projizieren; bei Ueberlappung gewinnt das naehere Objekt.
       2. Aufgedeckte Luecken mit gespiegelter HINTERGRUND-Textur fuellen.
-      3. Farben aus dem Original holen (kubisch, subpixelgenau).
+      3. Farben aus dem Original holen (Lanczos mit 8 Pixeln, erhaelt feine Details).
     """
     height, width = shift.shape
     tear = 1.0  # Tiefensprung in Pixeln, ab dem eine Flaeche als getrennt gilt
@@ -148,23 +173,18 @@ def _render_eye(img, shift, out, mirrored, limit):
             best[i] = best[edge]  # darf spaeteren Luecken als Hintergrund dienen
             hole += 1
 
-        # 3. Farben abtasten (Catmull-Rom; ganzzahlige Positionen bleiben exakt)
+        # 3. Farben abtasten (ganzzahlige Positionen bleiben exakt)
+        columns = np.empty(TAPS, np.int64)
         for i in range(width):
             u = source[i]
             base = math.floor(u)
-            f = u - base
-            w0 = ((-0.5 * f + 1.0) * f - 0.5) * f
-            w1 = (1.5 * f - 2.5) * f * f + 1.0
-            w2 = ((-1.5 * f + 2.0) * f + 0.5) * f
-            w3 = (0.5 * f - 0.5) * f * f
-            x0, x1 = (base - 1) % width, base % width
-            x2, x3 = (base + 1) % width, (base + 2) % width
-            target = i
-            if mirrored:
-                x0, x1 = width - 1 - x0, width - 1 - x1
-                x2, x3 = width - 1 - x2, width - 1 - x3
-                target = width - 1 - i
+            phase = int((u - base) * PHASES + 0.5)
+            for k in range(TAPS):
+                x = (base + k - TAPS // 2 + 1) % width
+                columns[k] = width - 1 - x if mirrored else x
+            target = width - 1 - i if mirrored else i
             for c in range(3):
-                v = (w0 * img[y, x0, c] + w1 * img[y, x1, c]
-                     + w2 * img[y, x2, c] + w3 * img[y, x3, c])
-                out[y, target, c] = int(min(max(v + 0.5, 0.0), limit))
+                v = 0.5
+                for k in range(TAPS):
+                    v += _LANCZOS[phase, k] * img[y, columns[k], c]
+                out[y, target, c] = int(min(max(v, 0.0), limit))

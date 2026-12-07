@@ -11,7 +11,7 @@ from __future__ import annotations
 
 # --- 3D-Effekt ---
 IPD_MM = 64.0             # Augenabstand in Millimetern
-PARALLAX_FACTOR = 1.0     # Staerke: 0.5 = dezent, 1.0 = natuerlich, 2.0 = kraeftig
+PARALLAX_FACTOR = 2.0     # Staerke: 0.5 = dezent, 1.0 = natuerlich, 2.0 = kraeftig
 NEAR_DISTANCE_M = 1.5     # Angenommene Entfernung des naechsten Objekts in Metern
 POLE_FADE_START = 50.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
 POLE_FADE_END = 80.0      # ... und ist hier komplett aus
@@ -26,6 +26,9 @@ TEMPORAL_SMOOTHING = 0.6  # 0 = aus, 0.6 = normal, 0.8 = stark gegen Flackern
 GUIDE_RADIUS = 16         # Suchradius in Pixeln (bei 8K)
 GUIDE_EPS = 0.0005        # kleiner = haelt sich strenger an Bildkanten
 GUIDE_COLOR = False       # True = Farbe statt Helligkeit als Fuehrung (genauer, langsamer)
+
+# --- Schaerfe ---
+SHARPNESS = 0.5           # 0 = Original, 0.5 = knackig, 1.0 = stark (kann Rauschen betonen)
 
 # --- Ausgabe (immer ohne Ton) ---
 CODEC = "h264"            # "h264" oder "h265" (fuer VR-Brillen in 8K, siehe README)
@@ -159,7 +162,8 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
     renderer = StereoRenderer(
         info.width, info.height, ipd_mm=IPD_MM, near_m=NEAR_DISTANCE_M, factor=PARALLAX_FACTOR,
         fade_start=POLE_FADE_START, fade_end=POLE_FADE_END,
-        guide_radius=GUIDE_RADIUS, guide_eps=GUIDE_EPS, guide_color=GUIDE_COLOR)
+        guide_radius=GUIDE_RADIUS, guide_eps=GUIDE_EPS, guide_color=GUIDE_COLOR,
+        sharpness=SHARPNESS)
 
     stop = threading.Event()
     reader = writer = None
