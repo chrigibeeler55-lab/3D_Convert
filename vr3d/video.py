@@ -25,7 +25,8 @@ def find_tool(name: str) -> str:
     root = Path(__file__).resolve().parent.parent
     places = [root, root / "ffmpeg" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
     if os.environ.get("LOCALAPPDATA"):
-        places.append(Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WinGet/Links")
+        winget = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WinGet"
+        places += [winget / "Links", *winget.glob("Packages/Gyan.FFmpeg*/*/bin")]
     for place in places:
         for candidate in (place / name, place / f"{name}.exe"):
             if candidate.is_file():

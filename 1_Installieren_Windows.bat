@@ -29,5 +29,5 @@ echo [4/4] Weitere Pakete installieren ...
 echo.
 ".venv\Scripts\python.exe" -c "import torch, transformers, numba, cv2; print('NVIDIA-Grafikkarte nutzbar:', 'JA' if torch.cuda.is_available() else 'NEIN')" || (echo FEHLER: Die Pakete lassen sich nicht laden. & pause & exit /b 1)
 echo.
-echo Fertig. Jetzt Videos auf "3D_Convert_Windows.bat" ziehen.
+echo Fertig. Jetzt Videos auf "3D_Convert_Pico_G3.bat" oder "3D_Convert_Windows.bat" ziehen.
 pause

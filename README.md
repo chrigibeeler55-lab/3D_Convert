@@ -56,7 +56,8 @@ Beim ersten Video wird zusätzlich das KI-Modell heruntergeladen (rund 100 MB).
 
 Insta360-Dateien (`.insv`) zuerst in Insta360 Studio als **360°-Video, 7680×3840, MP4** exportieren.
 
-- **Windows:** ein oder mehrere Videos auf `3D_Convert_Windows.bat` ziehen.
+- **Windows, Pico G3:** ein oder mehrere Videos auf `3D_Convert_Pico_G3.bat` ziehen.
+- **Windows, volle Auflösung:** Videos auf `3D_Convert_Windows.bat` ziehen.
 - **Fenster (Windows, macOS, Linux):** Starter doppelklicken und Videos ins Fenster ziehen.
   Auf dem Mac ist das der einzige Weg, weil der Finder keine Dateien an `.command` übergibt.
 

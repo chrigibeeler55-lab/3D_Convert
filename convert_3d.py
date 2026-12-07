@@ -220,7 +220,7 @@ def main() -> int:
         parser.error("--test braucht eine Zahl groesser als 0")
     if not args.videos:
         from gui import run_gui
-        run_gui()
+        run_gui(args.codec)
         return 0
 
     failed, model = 0, None

@@ -22,7 +22,7 @@ def format_time(seconds: float) -> str:
 
 
 class App:
-    def __init__(self):
+    def __init__(self, codec: str = convert_3d.CODEC):
         self.drop_works = True
         try:
             self.root = TkinterDnD.Tk()
@@ -52,7 +52,7 @@ class App:
         row.pack(fill="x", padx=14)
         self.test = tk.BooleanVar()
         ttk.Checkbutton(row, text="Nur 5 Sekunden testen", variable=self.test).pack(side="left")
-        self.codec = tk.StringVar(value=convert_3d.CODEC)
+        self.codec = tk.StringVar(value=codec)
         for value, label in (("h264", "H.264"), ("h265", "H.265"), ("pico", "Pico G3")):
             ttk.Radiobutton(row, text=label, value=value, variable=self.codec).pack(side="left", padx=(14, 0))
         self.stop_button = ttk.Button(row, text="Abbrechen", command=self.stop, state="disabled")
@@ -149,8 +149,8 @@ class App:
             self.root.destroy()
 
 
-def run_gui() -> None:
-    App().root.mainloop()
+def run_gui(codec: str = convert_3d.CODEC) -> None:
+    App(codec).root.mainloop()
 
 
 if __name__ == "__main__":
