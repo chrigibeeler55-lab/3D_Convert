@@ -196,7 +196,8 @@ def _pixel_format(encoder: str, ten_bit: bool) -> str:
 class Writer(_Process):
     """Schreibt das stumme 3D-Video (der Ton wird separat aufgenommen)."""
 
-    def __init__(self, path: Path, info: VideoInfo, encoder: str, bitrate: int, max_bitrate: int):
+    def __init__(self, path: Path, info: VideoInfo, encoder: str,
+                 bitrate: int, max_bitrate: int, size: tuple[int, int]):
         options = {**ENCODERS["h264"], **ENCODERS["h265"]}[encoder]
         tag = "hvc1" if encoder in ENCODERS["h265"] else "avc1"
         target_range = "pc" if info.full_range else "tv"
@@ -205,8 +206,8 @@ class Writer(_Process):
             [find_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
              "-f", "rawvideo", "-pix_fmt", "bgr48le" if info.ten_bit else "bgr24",
              "-s", f"{info.width}x{info.height * 2}", "-r", str(info.fps), "-i", "-", "-an",
-             "-vf", f"scale=in_range=pc:out_color_matrix={_scale_matrix(info)}:"
-                    f"out_range={target_range}:{_FLAGS},format={pixel_format}",
+             "-vf", f"scale={size[0]}:{size[1]}:in_range=pc:out_color_matrix={_scale_matrix(info)}:"
+                    f"out_range={target_range}:{_FLAGS.replace("bicubic", "lanczos")},format={pixel_format}",
              "-c:v", encoder, *options,
              "-b:v", f"{bitrate}M", "-maxrate", f"{max_bitrate}M", "-bufsize", f"{max_bitrate * 2}M",
              "-g", str(max(1, round(info.fps))), "-tag:v", tag,

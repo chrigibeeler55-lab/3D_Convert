@@ -13,25 +13,20 @@ from __future__ import annotations
 IPD_MM = 64.0             # Augenabstand in Millimetern
 PARALLAX_FACTOR = 2.0     # Staerke: 0.5 = dezent, 1.0 = natuerlich, 2.0 = kraeftig
 NEAR_DISTANCE_M = 1.5     # Angenommene Entfernung des naechsten Objekts in Metern
-POLE_FADE_START = 50.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
-POLE_FADE_END = 80.0      # ... und ist hier komplett aus
+MAX_PARALLAX_DEG = 3.5    # Obergrenze fuer sehr nahe Objekte (Augenkomfort)
+POLE_FADE_START = 45.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
+POLE_FADE_END = 75.0      # ... und ist hier komplett aus
 
 # --- KI-Tiefe ---
 DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"  # oder ...-Base-hf / ...-Large-hf
-DEPTH_WIDTH = 1536        # Breite der temporaeren KI-Kopie (1536 oder 2048)
-SEAM_PADDING = 0.15       # Ueberlappung an der 360-Grad-Naht (15 % je Seite)
+DEPTH_DETAIL = 518        # Breite jeder der 6 KI-Ansichten: 518 = normal, 756 = feiner, langsamer
 TEMPORAL_SMOOTHING = 0.6  # 0 = aus, 0.6 = normal, 0.8 = stark gegen Flackern
-
-# --- Kantenverfeinerung (Guided Filter mit 8K-Original) ---
-GUIDE_RADIUS = 16         # Suchradius in Pixeln (bei 8K)
-GUIDE_EPS = 0.0005        # kleiner = haelt sich strenger an Bildkanten
-GUIDE_COLOR = False       # True = Farbe statt Helligkeit als Fuehrung (genauer, langsamer)
 
 # --- Schaerfe ---
 SHARPNESS = 0.5           # 0 = Original, 0.5 = knackig, 1.0 = stark (kann Rauschen betonen)
 
 # --- Ausgabe (immer ohne Ton) ---
-CODEC = "h264"            # "h264" oder "h265" (fuer VR-Brillen in 8K, siehe README)
+CODEC = "h264"            # "h264", "h265" oder "pico" (Pico G3: H.265, hoechstens 5760x5760)
 BITRATE_MBPS = 120
 MAX_BITRATE_MBPS = 150
 
@@ -50,6 +45,7 @@ from tqdm import tqdm
 from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
+PICO_MAX_WIDTH = 5760
 _END = object()
 
 
@@ -153,23 +149,28 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
     if shutil.disk_usage(source.parent).free < needed:
         raise ConvertError(f"Zu wenig Speicherplatz: Es werden bis zu {needed / 1e9:.1f} GB benoetigt.")
 
-    encoder = choose_encoder(codec, info.width, info.height * 2, info.ten_bit)
+    # Nur das Pico-Profil verkleinert, und erst das fertige 3D-Bild beim Speichern.
+    width, height = info.width, info.height
+    if codec == "pico":
+        codec = "h265"
+        if width > PICO_MAX_WIDTH:
+            width, height = PICO_MAX_WIDTH, round(height * PICO_MAX_WIDTH / width / 2) * 2
+    encoder = choose_encoder(codec, width, height * 2, info.ten_bit)
     print(f"Encoder: {encoder}, {BITRATE_MBPS} Mbit/s", flush=True)
-    target = output_path(source, info.width, info.height, bool(seconds))
+    target = output_path(source, width, height, bool(seconds))
     partial = target.with_name(target.stem + ".unfertig.mp4")
 
-    estimator = DepthEstimator(model, DEPTH_WIDTH, SEAM_PADDING, TEMPORAL_SMOOTHING)
+    estimator = DepthEstimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
     renderer = StereoRenderer(
         info.width, info.height, ipd_mm=IPD_MM, near_m=NEAR_DISTANCE_M, factor=PARALLAX_FACTOR,
         fade_start=POLE_FADE_START, fade_end=POLE_FADE_END,
-        guide_radius=GUIDE_RADIUS, guide_eps=GUIDE_EPS, guide_color=GUIDE_COLOR,
-        sharpness=SHARPNESS)
+        sharpness=SHARPNESS, max_degrees=MAX_PARALLAX_DEG)
 
     stop = threading.Event()
     reader = writer = None
     try:
         reader = Reader(source, info, seconds)
-        writer = Writer(partial, info, encoder, BITRATE_MBPS, MAX_BITRATE_MBPS)
+        writer = Writer(partial, info, encoder, BITRATE_MBPS, MAX_BITRATE_MBPS, (width, height * 2))
         # Lesen, KI, Stereo-Berechnung und Schreiben laufen gleichzeitig.
         frames = _stage(reader, stop)
         with_depth = _stage(frames, stop, lambda frame: (frame, estimator(frame)))
@@ -209,7 +210,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="360-Grad-Mono-Video in 3D Top-Bottom umwandeln")
     parser.add_argument("videos", nargs="*", type=Path)
     parser.add_argument("--test", type=float, metavar="SEKUNDEN", help="nur den Anfang umwandeln")
-    parser.add_argument("--codec", choices=["h264", "h265"], default=CODEC)
+    parser.add_argument("--codec", choices=["h264", "h265", "pico"], default=CODEC)
     args = parser.parse_args()
     if args.test is not None and args.test <= 0:
         parser.error("--test braucht eine Zahl groesser als 0")

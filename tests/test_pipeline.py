@@ -1,5 +1,6 @@
 """Tests ohne KI-Download: python -m pytest tests"""
 import json
+import math
 import subprocess
 import sys
 from fractions import Fraction
@@ -11,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import convert_3d
-from vr3d.depth import DepthEstimator, unwrap_blend, wrap_pad
+from vr3d.depth import DepthEstimator, PanoramaViews
 from vr3d.stereo import StereoRenderer, _render_eye
 from vr3d.video import ConvertError, _frame_rate, find_tool
 
@@ -51,20 +52,32 @@ def test_whole_ring_shift_wraps():
     assert (left == np.roll(img, 7, 1)).all() and (right == np.roll(img, -7, 1)).all()
 
 
-def test_seam_blend_removes_step():
-    pad = 40
-    ring = np.zeros((4, 300), np.float32)
-    padded = wrap_pad(ring, pad) + np.linspace(0, 1, 300 + 2 * pad, dtype=np.float32)
-    plain = padded[:, pad:-pad]
-    assert abs(plain[0, 0] - plain[0, -1]) > 0.7           # nur wegschneiden: Stufe
-    core = unwrap_blend(padded, pad)
-    assert abs(core[0, 0] - core[0, -1]) < 0.02            # gemischt: nahtlos
+def test_views_give_vertical_objects_constant_depth_without_seam():
+    """Synthetischer Boden + Saeulen, jede Ansicht mit eigenem Massstab wie bei der KI."""
+    views = PanoramaViews(224)
+    height = 1.5
+
+    def depth_seen_by(k):
+        lon = views.centers[k] + views.side[None]
+        ground = np.tan(np.maximum(-views.latitude, 0)) / height
+        pillar = np.where(np.cos(lon * 5) > 0.8, 0.25, 0.0) * (views.latitude < 0.6)
+        return (np.maximum(ground, pillar) / np.cos(views.side) * (0.7 + 0.1 * k)).astype(np.float32)
+
+    merged = views.merge([depth_seen_by(k) for k in range(views.COUNT)])
+    row = lambda degrees: int((90 - degrees) / 180 * views.height)
+    columns = [round((math.radians(a) + math.pi) / (2 * math.pi) * views.width) % views.width
+               for a in range(-180, 180, 72)] + [round((a + 180) / 360 * views.width) for a in (0, 72, 144)]
+    inside = [c for c in columns if math.cos(5 * ((c + 0.5) / views.width * 2 * math.pi - math.pi)) > 0.9]
+    for c in inside:
+        assert merged[row(25), c] == pytest.approx(merged[row(-5), c], rel=0.03)  # oben = unten
+    floor = merged[row(-35)]
+    assert floor.std() / floor.mean() < 0.05 and abs(floor[0] - floor[-1]) / floor.mean() < 0.02
 
 
 def test_poles_untouched():
     img = np.random.default_rng(2).integers(0, 255, (256, 512, 3), np.uint8)
     renderer = StereoRenderer(512, 256, ipd_mm=64, near_m=0.3, factor=1, fade_start=50,
-                              fade_end=80, guide_radius=16, guide_eps=5e-4, guide_color=False)
+                              fade_end=80)
     out = renderer.render(img, np.ones((64, 128), np.float32))
     for rows in (slice(0, 14), slice(-14, None)):
         assert (out[:256][rows] == img[rows]).all() and (out[256:][rows] == img[rows]).all()
@@ -83,7 +96,7 @@ def test_smoothing_reduces_flicker():
 
     def flicker(smoothing):
         fake_model.calls = 0
-        estimator = DepthEstimator(fake_model, 448, 0.15, smoothing)
+        estimator = DepthEstimator(fake_model, 224, smoothing)
         maps = [estimator(frame) for _ in range(12)]
         return np.mean([np.abs(a - b).mean() for a, b in zip(maps[4:], maps[5:])])
 
@@ -113,6 +126,15 @@ def test_full_conversion(tmp_path, codec, pix_fmt, expected):
     side = {k: v for entry in video["side_data_list"] for k, v in entry.items()}
     assert side["projection"] == "equirectangular" and side["type"] == "top and bottom"
     assert len(list(tmp_path.iterdir())) == 2  # keine Reste
+
+
+def test_pico_profile_limits_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(convert_3d, "PICO_MAX_WIDTH", 768)
+    source = tmp_path / "a.mp4"
+    subprocess.run([find_tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1024x512:r=30",
+                    "-t", "0.1", str(source)], check=True)
+    fake_model.calls = 0
+    assert convert_3d.convert(source, fake_model, codec="pico").name == "a_3D_TB_768x768.mp4"
 
 
 def test_frame_rate_prefers_clean_nominal_value():

@@ -27,7 +27,7 @@ echo [4/4] Weitere Pakete installieren ...
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt || (echo. & echo FEHLER bei der Installation, siehe Meldung oben. & pause & exit /b 1)
 
 echo.
-".venv\Scripts\python.exe" -c "import torch, transformers, numba, cv2; cv2.ximgproc.guidedFilter; print('NVIDIA-Grafikkarte nutzbar:', 'JA' if torch.cuda.is_available() else 'NEIN')" || (echo FEHLER: Die Pakete lassen sich nicht laden. & pause & exit /b 1)
+".venv\Scripts\python.exe" -c "import torch, transformers, numba, cv2; print('NVIDIA-Grafikkarte nutzbar:', 'JA' if torch.cuda.is_available() else 'NEIN')" || (echo FEHLER: Die Pakete lassen sich nicht laden. & pause & exit /b 1)
 echo.
 echo Fertig. Jetzt Videos auf "3D_Convert_Windows.bat" ziehen.
 pause

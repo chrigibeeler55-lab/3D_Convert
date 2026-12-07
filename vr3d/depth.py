@@ -1,4 +1,4 @@
-"""KI-Tiefenschaetzung, nahtloser 360-Grad-Uebergang und zeitliche Glaettung.
+"""KI-Tiefenschaetzung aus unverzerrten Ansichten und zeitliche Glaettung.
 
 Nur hier wird verkleinert, und zwar ausschliesslich eine temporaere Kopie.
 Ergebnis: relative Naehe je Pixel, 0.0 = weit weg, 1.0 = ganz nah.
@@ -18,21 +18,96 @@ def wrap_pad(img: np.ndarray, pad: int) -> np.ndarray:
     return cv2.copyMakeBorder(img, 0, 0, pad, pad, cv2.BORDER_WRAP)
 
 
-def unwrap_blend(padded: np.ndarray, pad: int) -> np.ndarray:
-    """Schneidet das Padding weg und blendet die Ueberlappung dabei ein.
+class PanoramaViews:
+    """Zerlegt das 360-Grad-Bild in normale Blickrichtungen und setzt die Tiefe zusammen.
 
-    Reines Wegschneiden reicht nicht: Die KI bewertet denselben Bildinhalt am
-    linken und rechten Rand leicht verschieden, es bliebe eine Stufe. Deshalb
-    werden beide Schaetzungen zur Naht hin zu je 50 % gemischt.
+    Tiefen-KIs kennen nur normale Fotos. Im verzerrten 360-Grad-Bild schaetzen sie
+    z. B. eine Saeule oben anders ein als unten. Darum sieht die KI sechs waagrechte
+    Ansichten (90 Grad breit, je 30 Grad Ueberlappung).
+
+    Gespeichert wird 1 / waagrechte Entfernung. Dieser Wert ist an senkrechten
+    Objekten von oben bis unten gleich, genau wie die Parallaxe beim echten Sehen.
+    Die Ansichten bilden einen Ring, es gibt also keine Naht auf der Rueckseite.
     """
-    core = padded[:, pad:-pad].copy()
-    left_copy = padded[:, :pad]     # gleicher Inhalt wie der rechte Rand
-    right_copy = padded[:, -pad:]   # gleicher Inhalt wie der linke Rand
-    w = np.linspace(0.5, 1.0, pad, dtype=np.float32)[None, :]
-    core[:, :pad] = core[:, :pad] * w + right_copy * (1 - w)
-    w = w[:, ::-1]
-    core[:, -pad:] = core[:, -pad:] * w + left_copy * (1 - w)
-    return core
+    COUNT, FOV = 6, math.radians(90)
+
+    def __init__(self, view_width: int):
+        self.vw = max(8, round(view_width / PATCH)) * PATCH
+        self.vh = round(self.vw * 1.43 / PATCH) * PATCH  # rund +-55 Grad hoch
+        focal = self.vw / 2 / math.tan(self.FOV / 2)
+        self.width = round(focal * 2 * math.pi * 1.25 / 40) * 40
+        self.height = self.width // 2
+        self.centers = [(k + 0.5) * 2 * math.pi / self.COUNT - math.pi for k in range(self.COUNT)]
+
+        # Richtung jedes Pixels einer Ansicht
+        self.side = np.arctan((np.arange(self.vw) + 0.5 - self.vw / 2) / focal)
+        down = (np.arange(self.vh) + 0.5 - self.vh / 2) / focal
+        self.latitude = -np.arctan(down[:, None] * np.cos(self.side)[None])
+
+        # Rueckweg: Wo liegt jedes Panorama-Pixel in den Ansichten?
+        lon = (np.arange(self.width) + 0.5) / self.width * 2 * math.pi - math.pi
+        lat = math.pi / 2 - (np.arange(self.height) + 0.5) / self.height * math.pi
+        tan_lat = np.tan(np.clip(lat, -1.45, 1.45))[:, None]
+        self.maps, self.cosines, weights = [], [], []
+        for center in self.centers:
+            delta = (lon - center + math.pi) % (2 * math.pi) - math.pi
+            inside = np.abs(delta) < self.FOV / 2
+            delta = np.where(inside, delta, 0)
+            x = np.tan(delta) * focal + self.vw / 2 - 0.5
+            y = -tan_lat / np.cos(delta)[None] * focal + self.vh / 2 - 0.5
+            self.maps.append((np.broadcast_to(x, y.shape).astype(np.float32),
+                              np.clip(y, 0, self.vh - 1).astype(np.float32)))
+            self.cosines.append(np.cos(delta))
+            t = np.clip((self.FOV / 2 - np.abs(delta)) / (self.FOV - 2 * math.pi / self.COUNT), 0, 1)
+            weights.append(t * t * (3 - 2 * t) * inside)
+        self.weights = np.array(weights) / np.sum(weights, axis=0)
+
+    def split(self, pano: np.ndarray) -> list[np.ndarray]:
+        pad = self.width // 4
+        padded = wrap_pad(pano, pad)
+        y = ((0.5 - self.latitude / math.pi) * self.height - 0.5).astype(np.float32)
+        views = []
+        for center in self.centers:
+            x = (center + self.side + math.pi) / (2 * math.pi) * self.width - 0.5 + pad
+            views.append(cv2.remap(padded, np.broadcast_to(x, y.shape).astype(np.float32), y,
+                                   cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+        return views
+
+    def merge(self, depths: list[np.ndarray]) -> np.ndarray:
+        """Gleicht die Ansichten aneinander an und blendet sie ineinander."""
+        layers = [cv2.remap(depth * np.cos(self.side).astype(np.float32), *maps, cv2.INTER_LINEAR)
+                  for depth, maps in zip(depths, self.maps)]
+        gain, offset = self._match(layers)
+        return sum(np.maximum(layer * g + o * cos, 0) * w for layer, g, o, cos, w
+                   in zip(layers, gain, offset, self.cosines, self.weights)).astype(np.float32)
+
+    def _match(self, layers):
+        """Die KI liefert je Ansicht einen eigenen Massstab. Gesucht sind Faktor und
+        Versatz, bei denen benachbarte Ansichten in der Ueberlappung uebereinstimmen."""
+        n, rows = self.COUNT, slice(self.height // 4, self.height * 3 // 4, 6)
+        unit = float(np.median([layer[rows].mean() for layer in layers])) + 1e-6
+        equations = []
+        for k in range(n):
+            j = (k + 1) % n
+            cols = np.flatnonzero((self.weights[k] > 0.1) & (self.weights[j] > 0.1))[::6]
+            a, b = layers[k][rows][:, cols], layers[j][rows][:, cols]
+            block = np.zeros((a.size, 2 * n))
+            block[:, k], block[:, j] = a.ravel(), -b.ravel()
+            block[:, n + k] = np.broadcast_to(self.cosines[k][cols] * unit, a.shape).ravel()
+            block[:, n + j] = -np.broadcast_to(self.cosines[j][cols] * unit, a.shape).ravel()
+            equations.append(block / (np.maximum(a, b).ravel() + 0.1 * unit)[:, None])
+        equations = np.vstack(equations)
+        # Nebenbedingungen: mittlerer Faktor 1, Faktoren nahe 1, Versatz nahe 0
+        strength = math.sqrt(len(equations))
+        prior = np.diag([0.1 * strength] * n + [strength] * n)
+        mean = np.array([[strength] * n + [0.0] * n])
+        target = np.r_[np.zeros(len(equations)), [0.1 * strength] * n, np.zeros(n), strength * n]
+        solution = np.r_[np.ones(n), np.zeros(n)]
+        for _ in range(5):  # Ausreisser (z. B. Objektkanten) schrittweise weniger gewichten
+            weight = np.sqrt(0.03 / np.maximum(np.abs(equations @ solution), 0.03))
+            system = np.vstack([equations * weight[:, None], prior, mean])
+            solution = np.linalg.lstsq(system, target, rcond=None)[0]
+        return np.maximum(solution[:n], 0.1), solution[n:] * unit
 
 
 class DepthModel:
@@ -68,11 +143,10 @@ class DepthModel:
 class DepthEstimator:
     """Frame rein, stabile und nahtlose (kleine) Tiefenkarte raus."""
 
-    def __init__(self, model, width: int, pad_fraction: float, smoothing: float):
+    def __init__(self, model, view_width: int, smoothing: float):
         self.model = model
-        self.width = max(PATCH * 8, round(width / PATCH) * PATCH)
-        self.height = max(PATCH * 4, round(width / 2 / PATCH) * PATCH)
-        self.pad = max(1, math.ceil(self.width * pad_fraction / PATCH)) * PATCH
+        self.views = PanoramaViews(view_width)
+        self.pad = self.views.width // 20
         self.smoothing = float(np.clip(smoothing, 0.0, 0.95))
         self.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
         self.reset()
@@ -81,14 +155,15 @@ class DepthEstimator:
         self.range = self.prev_depth = self.prev_gray = None
 
     def __call__(self, frame: np.ndarray) -> np.ndarray:
-        small = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
+        size = (self.views.width, self.views.height)
+        small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
         if small.dtype == np.uint16:
             small = (small >> 8).astype(np.uint8)
 
-        raw = np.asarray(self.model(wrap_pad(small, self.pad)), np.float32)
-        if not np.isfinite(raw).all():
+        depths = [np.asarray(self.model(view), np.float32) for view in self.views.split(small)]
+        if not all(np.isfinite(depth).all() for depth in depths):
             raise RuntimeError("Das Tiefenmodell lieferte ungueltige Werte (NaN).")
-        depth = unwrap_blend(raw, self.pad)
+        depth = self.views.merge(depths)
 
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         if self.prev_gray is not None and self._is_cut(gray):
@@ -107,7 +182,9 @@ class DepthEstimator:
 
     def _normalize(self, depth: np.ndarray) -> np.ndarray:
         """Bringt die relative KI-Tiefe auf 0..1, ohne Spruenge zwischen Frames."""
-        now = np.percentile(depth, (2, 99))
+        # Nur +-45 Grad auswerten: Direkt ueber/unter der Kamera ist die Geometrie extrem.
+        band = depth[self.views.height // 4:self.views.height * 3 // 4]
+        now = np.percentile(band, (2, 99))
         self.range = now if self.range is None else 0.5 * self.range + 0.5 * now
         low, high = self.range
         if high - low < 1e-6:

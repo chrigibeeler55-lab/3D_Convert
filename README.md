@@ -6,30 +6,33 @@ Wandelt 360°-Mono-Videos (z. B. Insta360, 7680×3840) lokal per KI-Tiefenschät
 ## Architektur
 
 ```
-Video 7680×3840 ──FFmpeg──► Originalbild (wird nie skaliert) ─────────────┐
-                                 │                                        │
-                                 ▼ temporäre Kopie 1540×770               │
-                     15 % Rand links/rechts anfügen                       │
-                                 ▼                                        │
-                        Depth Anything V2 (GPU)                           │
-                                 ▼                                        │
-                     Rand überblenden und wegschneiden                    │
-                                 ▼                                        │
-                     Glättung über Optical Flow                           │
-                                 ▼                                        ▼
-                     Tiefe auf 8K ──► Guided Filter (Führung: 8K-Original)
-                                 ▼
-             linkes + rechtes Auge, Pole ausgeblendet, Lücken gefüllt
-                                 ▼
-          7680×7680 ──FFmpeg──► H.264/H.265 ──► 360°-3D-Metadaten
+Video 7680×3840 ──FFmpeg──► Originalbild (wird nie skaliert) ───────────┐
+                                 ▼ temporäre kleine Kopie               │
+              6 unverzerrte Ansichten rundum (je 90°, überlappend)      │
+                                 ▼                                      │
+                        Depth Anything V2 (GPU)                         │
+                                 ▼                                      │
+        Ansichten angleichen, nahtlos zum Ring zusammensetzen           │
+                                 ▼                                      │
+                     Glättung über Optical Flow                         ▼
+                                 └──► Tiefe auf 8K, Kanten exakt nach Originalfarben
+                                                  ▼
+               linkes + rechtes Auge, Pole ausgeblendet, Lücken gefüllt
+                                                  ▼
+               FFmpeg: H.264/H.265 ──► 360°-3D-Metadaten
 ```
+
+Warum sechs Ansichten? Tiefen-KIs kennen nur normale Fotos. Im verzerrten 360°-Bild schätzen sie
+eine Säule oben anders ein als unten. Die überlappenden Ansichten ersetzen auch das seitliche
+Padding: Der Ring hat hinten keine Naht. Die Kanten richtet ein Farbvergleich mit dem Original aus.
+Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 
 | Datei | Aufgabe |
 |---|---|
 | `convert_3d.py` | **Einstellungen (ganz oben)**, Ablauf, Fortschritt |
 | `gui.py` | Drag-and-Drop-Fenster |
-| `vr3d/depth.py` | KI-Tiefe, nahtlose Rückseite, Glättung |
-| `vr3d/stereo.py` | Guided Filter, Stereo-Bilder, Lückenfüllung |
+| `vr3d/depth.py` | 6 Ansichten, KI-Tiefe, Zusammensetzen, Glättung |
+| `vr3d/stereo.py` | Objektkanten, Stereo-Bilder, Lückenfüllung |
 | `vr3d/video.py` | Lesen und Schreiben mit FFmpeg |
 | `vr3d/metadata.py` | Google Spatial Media Metadata (V1 und V2) |
 
@@ -74,11 +77,14 @@ Standard ist H.264. Das Format endet offiziell aber bei rund 35,6 Millionen Pixe
 | Weiterverarbeiten am PC | nur mit Software-Dekodierung, vorher testen | gut |
 | Abspielen in der VR-Brille | voraussichtlich nicht möglich | Quest 3: bis etwa 30 Bilder/s |
 
-Umschalten im Fenster oder dauerhaft mit `CODEC = "h265"` in `convert_3d.py`.
+**Pico G3:** Im Fenster „Pico G3“ wählen. Die Brille spielt 360°-3D höchstens in 5760×5760 ab, das
+Profil speichert deshalb H.265 in dieser Grösse. Verkleinert wird erst das fertige 3D-Bild.
+
+Dauerhaft umschalten mit `CODEC = "h265"` oder `CODEC = "pico"` in `convert_3d.py`.
 
 ## Schärfe in der Brille
 
-Entscheidend ist die Auflösung der Quelle. Die Quest 3 zeigt etwa 25 Pixel pro Grad:
+Entscheidend ist die Auflösung der Quelle. Die Pico G3 zeigt etwa 19 Pixel pro Grad, die Quest 3 etwa 25:
 
 | Quelle | Pixel pro Grad |
 |---|---|
@@ -97,8 +103,8 @@ Deshalb immer das 8K-Original verwenden, nie eine Proxy-Datei.
 | `IPD_MM` | Augenabstand |
 | `NEAR_DISTANCE_M` | Entfernung des nächsten Objekts, draussen meist die Kamerahöhe über dem Boden; kleiner = mehr 3D |
 | `TEMPORAL_SMOOTHING` | höher = weniger Flackern |
-| `DEPTH_WIDTH` | 2048 für feinere Tiefe, langsamer |
-| `GUIDE_COLOR` | `True` = genauere Kanten, langsamer |
+| `DEPTH_DETAIL` | 756 für feinere Tiefe bei dünnen Objekten, langsamer |
+| `MAX_PARALLAX_DEG` | Obergrenze für sehr nahe Objekte; kleiner = angenehmer |
 
 Das Standardmodell (Small) darf kommerziell genutzt werden (Apache 2.0). Die Modelle Base und
 Large sind genauer, aber nur für nicht-kommerzielle Zwecke lizenziert (CC BY-NC 4.0).

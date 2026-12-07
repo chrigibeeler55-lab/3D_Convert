@@ -2,7 +2,7 @@
 # Manuell (NVIDIA): pip install torch --index-url https://download.pytorch.org/whl/cu132
 torch>=2.4
 transformers>=4.45
-opencv-contrib-python>=4.10   # enthaelt cv2.ximgproc.guidedFilter; NICHT zusaetzlich opencv-python installieren
+opencv-contrib-python>=4.10   # NICHT zusaetzlich opencv-python installieren
 numpy>=1.26
 numba>=0.60
 tqdm>=4.66

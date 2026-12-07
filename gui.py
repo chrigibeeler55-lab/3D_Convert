@@ -53,7 +53,7 @@ class App:
         self.test = tk.BooleanVar()
         ttk.Checkbutton(row, text="Nur 5 Sekunden testen", variable=self.test).pack(side="left")
         self.codec = tk.StringVar(value=convert_3d.CODEC)
-        for value, label in (("h264", "H.264"), ("h265", "H.265")):
+        for value, label in (("h264", "H.264"), ("h265", "H.265"), ("pico", "Pico G3")):
             ttk.Radiobutton(row, text=label, value=value, variable=self.codec).pack(side="left", padx=(14, 0))
         self.stop_button = ttk.Button(row, text="Abbrechen", command=self.stop, state="disabled")
         self.stop_button.pack(side="right")

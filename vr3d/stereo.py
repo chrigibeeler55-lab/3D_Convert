@@ -52,35 +52,32 @@ def sharpen(frame: np.ndarray, amount: float) -> np.ndarray:
 
 class StereoRenderer:
     def __init__(self, width, height, *, ipd_mm, near_m, factor, fade_start, fade_end,
-                 guide_radius, guide_eps, guide_color, sharpness=0.0):
+                 sharpness=0.0, max_degrees=90.0):
         self.width, self.height = width, height
         self.shift = max_shift_px(width, ipd_mm, near_m, factor)
         self.fade = pole_fade(height, fade_start, fade_end)
-        self.radius = max(1, round(guide_radius * width / 7680))
-        self.eps = guide_eps * 255.0 ** 2
-        self.guide_color = guide_color
         self.sharpness = sharpness
+        self.max_shift = max_degrees / 2 / 360 * width
 
     def refine(self, depth: np.ndarray, frame: np.ndarray) -> np.ndarray:
-        """Tiefe hochskalieren und an den Kanten des 8K-Originals ausrichten."""
+        """Tiefe hochskalieren und an den Kanten des Originalbilds ausrichten."""
         # Auch hier mit Ueberlappung rechnen, damit die Naht hinten sauber bleibt.
         small_pad, pad = depth.shape[1] // 20, self.width // 20
         big = cv2.resize(wrap_pad(depth, small_pad), (self.width + 2 * pad, self.height),
                          interpolation=cv2.INTER_LINEAR)
-        guide = frame if frame.dtype == np.uint8 else cv2.convertScaleAbs(frame, alpha=1 / 257)
-        if not self.guide_color:
-            guide = cv2.cvtColor(guide, cv2.COLOR_BGR2GRAY)
-        fine = cv2.ximgproc.guidedFilter(wrap_pad(guide, pad), big, self.radius, self.eps)
+        shift = np.clip(big, 0, 1) * self.shift
+        # Sehr Nahes weich begrenzen, sonst schielt man beim Blick auf den Boden.
+        shift = (self.max_shift * np.tanh(shift / self.max_shift)).astype(np.float32)
 
-        shift = np.clip(fine, 0, 1) * self.shift
-        # Weiche Tiefenrampen an Objektkanten zu klaren Stufen machen, sonst
-        # entstehen "fliegende" Pixel zwischen Vorder- und Hintergrund.
-        kernel = np.ones((9, 9), np.uint8)
+        # Unschaerfe der hochskalierten Tiefe in Pixeln bestimmt die Breite der Kantenzone.
+        reach = max(1, round(1.75 * self.width / depth.shape[1]))
+        kernel = np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)
         near, far = cv2.dilate(shift, kernel), cv2.erode(shift, kernel)
-        snapped = np.where(near - shift < shift - far, near, far)
-        shift = np.where(near - far > 2.0, snapped, shift)
+        threshold = max(0.75, self.width / 3840)
+        brightness = 255.0 / np.iinfo(frame.dtype).max
+        shift = _snap_edges(wrap_pad(frame, pad), shift, near, far, threshold, 2 * reach, brightness)
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
-        shift = cv2.dilate(shift, np.ones((3, 3), np.uint8))
+        shift = cv2.dilate(shift, np.ones((5, 5), np.uint8))
         return shift[:, pad:-pad] * self.fade
 
     def render(self, frame: np.ndarray, depth: np.ndarray) -> np.ndarray:
@@ -92,6 +89,46 @@ class StereoRenderer:
         _render_eye(frame, shift, out[:self.height], False, limit)
         _render_eye(frame, shift, out[self.height:], True, limit)
         return out
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def _snap_edges(img, shift, near, far, threshold, window, brightness):
+    """Macht aus weichen Tiefenkanten exakte Objektkonturen.
+
+    Jedes Pixel der Kantenzone wird entweder ganz dem Objekt (near) oder ganz dem
+    Hintergrund (far) zugeordnet, je nachdem, welcher Seite seine Farbe im
+    Originalbild aehnlicher ist. So bleibt ein Pfosten ueberall gleich tief und
+    bekommt keinen Hof.
+    """
+    height, width = shift.shape
+    out = shift.copy()
+    stride = max(1, window // 4)
+    for y in prange(height):
+        for x in range(width):
+            span = near[y, x] - far[y, x]
+            if span <= threshold:
+                continue
+            sums = np.zeros((2, 3))
+            counts = np.zeros(2)
+            for yy in range(max(0, y - window), min(height, y + window + 1), stride):
+                for xx in range(max(0, x - window), min(width, x + window + 1), stride):
+                    level = (shift[yy, xx] - far[y, x]) / span
+                    side = 0 if level > 0.8 else 1
+                    if 0.2 <= level <= 0.8 or level < -0.5 or level > 1.5:
+                        continue
+                    counts[side] += 1
+                    for c in range(3):
+                        sums[side, c] += img[yy, xx, c]
+            vote = 1.2 * ((shift[y, x] - far[y, x]) / span - 0.5)
+            if counts[0] > 0 and counts[1] > 0:
+                to_near = to_far = 0.0
+                for c in range(3):
+                    to_near += (img[y, x, c] - sums[0, c] / counts[0]) ** 2
+                    to_far += (img[y, x, c] - sums[1, c] / counts[1]) ** 2
+                to_near, to_far = math.sqrt(to_near) * brightness, math.sqrt(to_far) * brightness
+                vote += (to_far - to_near) / (to_far + to_near + 20.0)
+            out[y, x] = near[y, x] if vote > 0 else far[y, x]
+    return out
 
 
 @njit(parallel=True, nogil=True, cache=True)
@@ -166,9 +203,12 @@ def _render_eye(img, shift, out, mirrored, limit):
                         break
                     usable += 1
             # Textur hin und her spiegeln: 0 1 2 .. n-1 n-1 .. 2 1 0 0 1 ..
-            j = hole % (2 * usable)
-            if j >= usable:
-                j = 2 * usable - 1 - j
+            # Die zwei Pixel direkt am Objekt auslassen, sie enthalten Mischfarben.
+            skip = min(2, usable - 1)
+            j = hole % (2 * (usable - skip))
+            if j >= usable - skip:
+                j = 2 * (usable - skip) - 1 - j
+            j += skip
             source[i] = source[(edge - j) % width]
             best[i] = best[edge]  # darf spaeteren Luecken als Hintergrund dienen
             hole += 1
