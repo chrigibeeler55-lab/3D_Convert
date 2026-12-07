@@ -34,6 +34,7 @@ Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 | `convert_3d.py` | **Einstellungen (ganz oben)**, Ablauf, Fortschritt |
 | `gui.py` | Drag-and-Drop-Fenster |
 | `vr3d/depth.py` | 6 Ansichten, KI-Tiefe, Zusammensetzen, Glättung |
+| `vr3d/details.py` | dünne Gegenstände wie Lampenstangen nachrechnen |
 | `vr3d/people.py` | Personen finden, verfolgen und einzeln nachrechnen |
 | `vr3d/stereo.py` | Objektkanten, Stereo-Bilder, Lückenfüllung |
 | `vr3d/video.py` | Lesen und Schreiben mit FFmpeg |
@@ -113,6 +114,7 @@ Deshalb immer das 8K-Original verwenden, nie eine Proxy-Datei.
 | `EYE_HEIGHT_M` | gefühlte Augenhöhe; grösser = Boden weiter weg |
 | `TEMPORAL_SMOOTHING` | höher = weniger Flackern |
 | `DEPTH_DETAIL` | KI-Auflösung: 518 schnell, 756 fein (Standard), 1022 sehr fein |
+| `THIN_OBJECTS_VIDEO` | `True` = dünne Gegenstände auch in Videos nachrechnen (rund viermal so lange) |
 | `MAX_PARALLAX_DEG` | Obergrenze für sehr nahe Objekte; kleiner = angenehmer |
 
 Das Standardmodell (Small) und die Personen-Erkennung YOLOX dürfen kommerziell genutzt werden (Apache 2.0). Die Modelle Base und

@@ -18,6 +18,8 @@ POLE_FADE_START = 60.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D n
 POLE_FADE_END = 85.0      # ... und ist hier komplett aus
 
 # --- KI-Tiefe ---
+THIN_OBJECTS_IMAGE = True  # Lampenstangen, Kabel usw. in Bildern einzeln nachrechnen
+THIN_OBJECTS_VIDEO = False # dasselbe fuer Videos: rund viermal so lange Rechenzeit
 REFINE_PEOPLE = True      # Personen einzeln nachrechnen (Koepfe, Haare)
 IMAGE_DEPTH_DETAIL = 1022 # dasselbe fuer Einzelbilder (hier zaehlt die Zeit kaum)
 DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"  # oder ...-Base-hf / ...-Large-hf
@@ -140,7 +142,7 @@ def load_depth_model():
     return model
 
 
-def make_estimator(model, detail: int, smoothing: float):
+def make_estimator(model, detail: int, smoothing: float, thin_objects: bool):
     from vr3d.depth import DepthEstimator
     from vr3d.people import People, load_detector
 
@@ -150,7 +152,7 @@ def make_estimator(model, detail: int, smoothing: float):
             people = People(load_detector(), model)
         except Exception as error:  # z. B. kein Internet beim ersten Start
             print(f"Hinweis: Personen werden nicht extra berechnet ({error})", flush=True)
-    return DepthEstimator(model, detail, smoothing, people)
+    return DepthEstimator(model, detail, smoothing, people, thin_objects)
 
 
 def make_renderer(width: int, height: int):
@@ -169,7 +171,8 @@ def convert_image(source: Path, model, codec: str) -> Path:
     image = read_image(source)
     height, width = image.shape[:2]
     check_shape(width, height)
-    stereo = make_renderer(width, height).render(image, make_estimator(model, IMAGE_DEPTH_DETAIL, 0)(image))
+    stereo = make_renderer(width, height).render(image, make_estimator(
+        model, IMAGE_DEPTH_DETAIL, 0, THIN_OBJECTS_IMAGE)(image))
     if codec == "pico" and width > PICO_MAX_IMAGE_WIDTH:
         height, width = round(height * PICO_MAX_IMAGE_WIDTH / width), PICO_MAX_IMAGE_WIDTH
         stereo = cv2.resize(stereo, (width, height * 2), interpolation=cv2.INTER_AREA)
@@ -212,7 +215,7 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
     target = output_path(source, width, height, bool(seconds))
     partial = target.with_name(f"{target.stem}.unfertig-{os.getpid()}.mp4")
 
-    estimator = make_estimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
+    estimator = make_estimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING, THIN_OBJECTS_VIDEO)
     renderer = make_renderer(info.width, info.height)
 
     stop = threading.Event()

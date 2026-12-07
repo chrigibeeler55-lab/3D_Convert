@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .details import add_thin_objects
+
 PATCH = 14  # Depth Anything arbeitet in 14x14-Pixel-Kacheln
 
 
@@ -161,8 +163,8 @@ class Depth:
 class DepthEstimator:
     """Frame rein, stabile und nahtlose (kleine) Tiefenkarte raus."""
 
-    def __init__(self, model, view_width: int, smoothing: float, people=None):
-        self.model, self.people = model, people
+    def __init__(self, model, view_width: int, smoothing: float, people=None, details: bool = False):
+        self.model, self.people, self.details = model, people, details
         self.views = PanoramaViews(view_width)
         self.pad = self.views.width // 20
         self.smoothing = float(np.clip(smoothing, 0.0, 0.95))
@@ -189,6 +191,8 @@ class DepthEstimator:
         if self.prev_gray is not None and self._is_cut(gray):
             self.reset()
         depth = self._normalize(depth)
+        if self.details:
+            depth = add_thin_objects(self.model, frame, depth)
         motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:
             depth, motion, trust = self._smooth(depth, gray)

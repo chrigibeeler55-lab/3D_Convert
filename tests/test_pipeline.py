@@ -12,7 +12,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import convert_3d
+from vr3d import details
 
+convert_3d.THIN_OBJECTS_IMAGE = False
 convert_3d.REFINE_PEOPLE = False  # Tests ohne Download
 from vr3d.depth import Depth, DepthEstimator, PanoramaViews
 from vr3d.image import read_image, write_image
@@ -188,6 +190,29 @@ def test_person_gets_head_back_and_poster_is_ignored():
     flat = np.full_like(near, 0.05)
     people = People(lambda frame: [(box, 0.9)], zoomed)
     assert (people(np.zeros((1000, 2000, 3), np.uint8), flat)[0] == flat).all()
+
+
+def test_hanging_lamp_rod_gets_constant_depth():
+    """Raum mit Decke und Rueckwand; die Stange fehlt im Panorama, nur der Zoom sieht sie."""
+    h, w = 1000, 2000
+    lat = (0.5 - (np.arange(h) + 0.5) / h) * math.pi
+    wall = np.maximum(np.maximum(0.08, 0.4 * np.tan(np.clip(lat, 0, 1.3))), np.tan(np.clip(-lat, 0, 1.3)))
+    near = np.repeat(wall[:, None], w, axis=1).astype(np.float32)
+    frame = np.full((h, w, 3), 230, np.uint8)
+    attach = int(np.argmin(np.abs(lat - math.atan(0.15 / 0.4))))
+    frame[attach:510, 1000:1005] = 20
+    truth = near.copy()
+    truth[attach:510, 1000:1005] = 0.15
+    tiles = iter(list(details._tiles()))
+
+    def zoomed(crop):
+        lon, latitude, scale = details._rays(*next(tiles))
+        return details._sample(truth, lon, latitude) / scale * 7
+
+    result = details.add_thin_objects(zoomed, frame, near)
+    assert result[attach + 5:500, 1002] == pytest.approx(0.15, abs=0.012)
+    assert np.ptp(result[attach + 12:500, 1002]) < 0.005
+    assert (result[:, 1100:] == near[:, 1100:]).all()
 
 
 def test_frame_rate_prefers_clean_nominal_value():
