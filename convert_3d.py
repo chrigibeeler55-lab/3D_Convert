@@ -18,6 +18,7 @@ POLE_FADE_START = 60.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D n
 POLE_FADE_END = 85.0      # ... und ist hier komplett aus
 
 # --- KI-Tiefe ---
+REFINE_PEOPLE = True      # Personen einzeln nachrechnen (Koepfe, Haare)
 IMAGE_DEPTH_DETAIL = 1022 # dasselbe fuer Einzelbilder (hier zaehlt die Zeit kaum)
 DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"  # oder ...-Base-hf / ...-Large-hf
 DEPTH_DETAIL = 756        # Breite jeder der 6 KI-Ansichten: 518 = schnell, 756 = fein, 1022 = sehr fein
@@ -139,6 +140,19 @@ def load_depth_model():
     return model
 
 
+def make_estimator(model, detail: int, smoothing: float):
+    from vr3d.depth import DepthEstimator
+    from vr3d.people import People, load_detector
+
+    people = None
+    if REFINE_PEOPLE:
+        try:
+            people = People(load_detector(), model)
+        except Exception as error:  # z. B. kein Internet beim ersten Start
+            print(f"Hinweis: Personen werden nicht extra berechnet ({error})", flush=True)
+    return DepthEstimator(model, detail, smoothing, people)
+
+
 def make_renderer(width: int, height: int):
     from vr3d.stereo import StereoRenderer
 
@@ -151,12 +165,11 @@ def make_renderer(width: int, height: int):
 def convert_image(source: Path, model, codec: str) -> Path:
     """Wandelt ein einzelnes 360-Grad-Bild um. JPG bleibt JPG, PNG und TIFF bleiben verlustfrei."""
     import cv2
-    from vr3d.depth import DepthEstimator
 
     image = read_image(source)
     height, width = image.shape[:2]
     check_shape(width, height)
-    stereo = make_renderer(width, height).render(image, DepthEstimator(model, IMAGE_DEPTH_DETAIL, 0)(image))
+    stereo = make_renderer(width, height).render(image, make_estimator(model, IMAGE_DEPTH_DETAIL, 0)(image))
     if codec == "pico" and width > PICO_MAX_IMAGE_WIDTH:
         height, width = round(height * PICO_MAX_IMAGE_WIDTH / width), PICO_MAX_IMAGE_WIDTH
         stereo = cv2.resize(stereo, (width, height * 2), interpolation=cv2.INTER_AREA)
@@ -172,7 +185,6 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
 
     on_progress(fertige_frames, alle_frames, restsekunden) ist fuer das Fenster gedacht.
     """
-    from vr3d.depth import DepthEstimator
     from vr3d.metadata import inject_360_top_bottom
 
     source = Path(source).resolve()
@@ -200,7 +212,7 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
     target = output_path(source, width, height, bool(seconds))
     partial = target.with_name(f"{target.stem}.unfertig-{os.getpid()}.mp4")
 
-    estimator = DepthEstimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
+    estimator = make_estimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
     renderer = make_renderer(info.width, info.height)
 
     stop = threading.Event()

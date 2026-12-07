@@ -5,3 +5,4 @@ __pycache__/
 *.mov
 *.mkv
 *.insv
+models/

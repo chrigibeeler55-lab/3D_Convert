@@ -121,7 +121,10 @@ class StereoRenderer:
         threshold = max(0.5, 0.5 * self.width / 3840)
         brightness = 255.0 / np.iinfo(frame.dtype).max
         old, trust = self._previous_shift(depth, pad)
-        self.state = _snap_edges(wrap_pad(frame, pad), shift, near, far, old, trust,
+        people = self.trust_off
+        if depth.people is not None:
+            people = cv2.resize(wrap_pad(depth.people, small_pad), (self.width + 2 * pad, self.height))
+        self.state = _snap_edges(wrap_pad(frame, pad), shift, near, far, old, trust, people,
                                  threshold, 2 * reach, brightness)
         self.state = cv2.medianBlur(self.state, 3)  # einzelne Ausreisser-Pixel entfernen
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
@@ -164,7 +167,7 @@ def _settle(value, old, trust, same_surface):
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def _snap_edges(img, shift, near, far, old, trust, threshold, window, brightness):
+def _snap_edges(img, shift, near, far, old, trust, people, threshold, window, brightness):
     """Macht aus weichen Tiefenkanten exakte Objektkonturen.
 
     Jedes Pixel der Kantenzone wird entweder ganz dem Objekt (near) oder ganz dem
@@ -206,6 +209,8 @@ def _snap_edges(img, shift, near, far, old, trust, threshold, window, brightness
             if trust[y, x] > 0:
                 level = (old[y, x] - far[y, x]) / span - 0.5
                 vote += 1.6 * trust[y, x] * min(max(level, -0.5), 0.5)
+            if people[y, x] > 0.5:  # Haare nicht wegen aehnlicher Farbe dem Hintergrund geben
+                vote = 1.0
             value = near[y, x] if vote > 0 else far[y, x]
             out[y, x] = _settle(value, old[y, x], trust[y, x], max(threshold, 0.4 * span))
     return out

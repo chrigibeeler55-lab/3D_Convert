@@ -149,13 +149,14 @@ class Depth:
     near: np.ndarray                   # Augenhoehe / Entfernung: 0 = unendlich, 1 = eine Augenhoehe weit
     motion: np.ndarray | None = None   # Verschiebung zum vorherigen Bild in Pixeln
     trust: np.ndarray | None = None    # 0..1: Wie sicher ist diese Verschiebung?
+    people: np.ndarray | None = None   # 0..1: Hier ist sicher eine Person
 
 
 class DepthEstimator:
     """Frame rein, stabile und nahtlose (kleine) Tiefenkarte raus."""
 
-    def __init__(self, model, view_width: int, smoothing: float):
-        self.model = model
+    def __init__(self, model, view_width: int, smoothing: float, people=None):
+        self.model, self.people = model, people
         self.views = PanoramaViews(view_width)
         self.pad = self.views.width // 20
         self.smoothing = float(np.clip(smoothing, 0.0, 0.95))
@@ -164,6 +165,8 @@ class DepthEstimator:
 
     def reset(self) -> None:
         self.range = self.prev_depth = self.prev_gray = None
+        if self.people:
+            self.people.reset()
 
     def __call__(self, frame: np.ndarray) -> Depth:
         size = (self.views.width, self.views.height)
@@ -184,7 +187,10 @@ class DepthEstimator:
         if self.smoothing > 0 and self.prev_depth is not None:
             depth, motion, trust = self._smooth(depth, gray)
         self.prev_depth, self.prev_gray = depth, gray
-        return Depth(depth, motion, trust)
+        solid = None
+        if self.people:
+            depth, solid = self.people(frame, depth)
+        return Depth(depth, motion, trust, solid)
 
     def _is_cut(self, gray: np.ndarray) -> bool:
         """Szenenschnitt? Dann darf nicht mit dem alten Bild gemischt werden."""

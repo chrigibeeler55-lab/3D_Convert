@@ -14,7 +14,9 @@ Video 7680×3840 ──FFmpeg──► Originalbild (wird nie skaliert) ──�
                                  ▼                                      │
         Ansichten angleichen, nahtlos zum Ring zusammensetzen           │
                                  ▼                                      │
-                     Glättung über Optical Flow                         ▼
+                     Glättung über Optical Flow                         │
+                                 ▼                                      │
+     Personen suchen, heranzoomen, mit Kopf und Haaren nachrechnen      ▼
                                  └──► Tiefe auf 8K, Kanten exakt nach Originalfarben
                                                   ▼
                linkes + rechtes Auge, Pole ausgeblendet, Lücken gefüllt
@@ -32,6 +34,7 @@ Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 | `convert_3d.py` | **Einstellungen (ganz oben)**, Ablauf, Fortschritt |
 | `gui.py` | Drag-and-Drop-Fenster |
 | `vr3d/depth.py` | 6 Ansichten, KI-Tiefe, Zusammensetzen, Glättung |
+| `vr3d/people.py` | Personen finden, verfolgen und einzeln nachrechnen |
 | `vr3d/stereo.py` | Objektkanten, Stereo-Bilder, Lückenfüllung |
 | `vr3d/video.py` | Lesen und Schreiben mit FFmpeg |
 | `vr3d/image.py` | Bilder lesen und schreiben |
@@ -51,7 +54,7 @@ Falls Windows warnt: „Weitere Informationen“ → „Trotzdem ausführen“.
 **macOS / Linux:** `1_Installieren_Mac_Linux.command` starten. Voraussetzung auf dem Mac sind
 Python von [python.org](https://www.python.org) und [Homebrew](https://brew.sh).
 
-Beim ersten Video wird zusätzlich das KI-Modell heruntergeladen (rund 100 MB).
+Beim ersten Video werden zusätzlich das KI-Modell (rund 100 MB) und die Personen-Erkennung (36 MB) heruntergeladen.
 
 ## Benutzung
 
@@ -112,7 +115,7 @@ Deshalb immer das 8K-Original verwenden, nie eine Proxy-Datei.
 | `DEPTH_DETAIL` | KI-Auflösung: 518 schnell, 756 fein (Standard), 1022 sehr fein |
 | `MAX_PARALLAX_DEG` | Obergrenze für sehr nahe Objekte; kleiner = angenehmer |
 
-Das Standardmodell (Small) darf kommerziell genutzt werden (Apache 2.0). Die Modelle Base und
+Das Standardmodell (Small) und die Personen-Erkennung YOLOX dürfen kommerziell genutzt werden (Apache 2.0). Die Modelle Base und
 Large sind genauer, aber nur für nicht-kommerzielle Zwecke lizenziert (CC BY-NC 4.0).
 
 ## FFmpeg-Befehle

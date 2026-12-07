@@ -12,8 +12,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import convert_3d
+
+convert_3d.REFINE_PEOPLE = False  # Tests ohne Download
 from vr3d.depth import Depth, DepthEstimator, PanoramaViews
 from vr3d.image import read_image, write_image
+from vr3d.people import People
 from vr3d.stereo import StereoRenderer, _render_eye
 from vr3d.video import ConvertError, _frame_rate, find_tool
 
@@ -162,6 +165,28 @@ def test_pico_profile_limits_size(tmp_path, monkeypatch):
                     "-t", "0.1", str(source)], check=True)
     fake_model.calls = 0
     assert convert_3d.convert(source, fake_model, codec="pico").name == "a_3D_TB_768x768.mp4"
+
+
+def test_person_gets_head_back_and_poster_is_ignored():
+    """Panorama-Tiefe ohne Kopf, herangezoomte Tiefe mit Kopf; die Person steht auf der Naht."""
+    near = np.full((1000, 2000), 0.05, np.float32)
+    near[480:580, np.arange(-10, 10)] = 0.2              # Koerper, Kopf (450-480) fehlt
+    box = np.array([-2.7, 81.0, 5.4, 23.4])
+
+    def zoomed(crop):
+        assert crop.shape == (420, 336, 3)
+        depth = np.full((420, 336), 1.0, np.float32)
+        depth[55:365, 130:206] = 3.0
+        return depth
+
+    people = People(lambda frame: [(box, 0.9)], zoomed)
+    result, solid = people(np.zeros((1000, 2000, 3), np.uint8), near)
+    assert result[465, 0] == pytest.approx(0.2, abs=0.01) and solid[465, -2] == 1
+    assert result[465, 60] == pytest.approx(0.05) and solid[465, 60] == 0
+
+    flat = np.full_like(near, 0.05)
+    people = People(lambda frame: [(box, 0.9)], zoomed)
+    assert (people(np.zeros((1000, 2000, 3), np.uint8), flat)[0] == flat).all()
 
 
 def test_frame_rate_prefers_clean_nominal_value():
