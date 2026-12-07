@@ -12,6 +12,7 @@ import numpy as np
 from numba import njit, prange
 
 from .depth import Depth, wrap_pad
+from .layers import Backdrop, cut_out, draw_layer, pure_colors
 
 
 def shift_px(width: int, ipd_mm: float, distance_m: float) -> float:
@@ -91,7 +92,8 @@ class StereoRenderer:
                  sharpness=0.0, max_degrees=90.0):
         self.width, self.height = width, height
         self.unit = factor * shift_px(width, ipd_mm, eye_height)
-        self.state = self.trust_off = None
+        self.state = self.trust_off = self.alpha = None
+        self.backdrop = Backdrop()
         self.fade = pole_fade(height, fade_start, fade_end)
         self.sharpness = sharpness
         self.max_shift = max_degrees / 2 / 360 * width
@@ -123,6 +125,24 @@ class StereoRenderer:
         y = motion[..., 1] * (self.height / depth.near.shape[0]) + np.arange(size[1], dtype=np.float32)[:, None]
         return cv2.remap(self.state, x, y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE), trust
 
+    def _steady(self, alpha: np.ndarray, depth: Depth) -> np.ndarray:
+        """Beruhigt die Kanten freigestellter Personen, der Bewegung nachgefuehrt."""
+        if self.alpha is not None and depth.motion is not None:
+            rows = np.flatnonzero(np.maximum(alpha, self.alpha).max(axis=1) > 0)
+            if len(rows):
+                part = slice(rows[0], rows[-1] + 1)
+                size, (h, w) = (self.width, self.height), depth.near.shape
+                motion = cv2.resize(cv2.blur(depth.motion, (9, 9)), size)[part]
+                trust = cv2.resize(depth.trust.astype(np.float32), size)[part]
+                x = np.arange(self.width, dtype=np.float32) + motion[..., 0] * (self.width / w)
+                y = np.arange(part.start, part.stop, dtype=np.float32)[:, None] + motion[..., 1] * (self.height / h)
+                old = cv2.remap(self.alpha, x.astype(np.float32), y.astype(np.float32), cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_WRAP)
+                keep = 0.5 * np.clip(2 * trust, 0, 1)
+                alpha[part] = alpha[part] * (1 - keep) + old * keep
+        self.alpha = alpha.copy()
+        return alpha
+
     def _thin_details(self, frame: np.ndarray) -> np.ndarray:
         """Schmale Strukturen im Bild, z. B. Dachspitzen, Antennen und Masten."""
         size = max(5, round(17 * self.width / 3840))
@@ -152,17 +172,11 @@ class StereoRenderer:
         threshold = max(0.5, 0.5 * self.width / 3840)
         brightness = 255.0 / np.iinfo(frame.dtype).max
         old, trust = self._previous_shift(depth, pad)
-        people = self.trust_off
-        if depth.people is not None:
-            people = cv2.resize(wrap_pad(depth.people, small_pad), (self.width + 2 * pad, self.height))
-        self.state = _snap_edges(wrap_pad(frame, pad), shift, near, far, old, trust, people,
+        self.state = _snap_edges(wrap_pad(frame, pad), shift, near, far, old, trust,
                                  threshold, 2 * reach, brightness)
         self.state = cv2.medianBlur(self.state, 3)  # einzelne Ausreisser-Pixel entfernen
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
         shift = cv2.dilate(self.state, np.ones((5, 5), np.uint8))
-        if depth.people is not None:
-            blend = np.clip((people - 0.3) / 0.4, 0, 1)
-            shift = shift + (self.state - shift) * blend
         return shift[:, pad:-pad] * self.fade
 
     def render(self, frame: np.ndarray, depth: Depth) -> np.ndarray:
@@ -172,8 +186,17 @@ class StereoRenderer:
         frame = sharpen(frame, self.sharpness, _moving(depth, frame.shape))
         out = np.empty((self.height * 2, self.width, 3), frame.dtype)
         limit = float(np.iinfo(frame.dtype).max)
-        _render_eye(frame, shift, out[:self.height], False, limit)
-        _render_eye(frame, shift, out[self.height:], True, limit)
+        eyes = ((out[:self.height], False), (out[self.height:], True))
+        if depth.front is None or (depth.front.cover is None and not depth.front.patches):
+            for eye, mirrored in eyes:
+                _render_eye(frame, shift, eye, mirrored, limit)
+            return out
+        alpha, front_shift, gap = cut_out(depth.front, frame, self._parallax, lambda new: self._steady(new, depth))
+        front_shift *= self.fade
+        background, objects = self.backdrop(frame, gap, depth.motion), pure_colors(frame, alpha)
+        for eye, mirrored in eyes:
+            _render_eye(background, shift, eye, mirrored, limit)
+            draw_layer(objects, alpha, front_shift, eye, mirrored, limit, _LANCZOS)
         return out
 
 
@@ -202,7 +225,7 @@ def _settle(value, old, trust, same_surface):
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def _snap_edges(img, shift, near, far, old, trust, people, threshold, window, brightness):
+def _snap_edges(img, shift, near, far, old, trust, threshold, window, brightness):
     """Macht aus weichen Tiefenkanten exakte Objektkonturen.
 
     Jedes Pixel der Kantenzone wird entweder ganz dem Objekt (near) oder ganz dem
@@ -218,8 +241,6 @@ def _snap_edges(img, shift, near, far, old, trust, people, threshold, window, br
     stride = max(1, window // 4)
     for y in prange(height):
         for x in range(width):
-            if people[y, x] > 0.3:  # Personen sind schon fertig, weich und ruhig
-                continue
             span = near[y, x] - far[y, x]
             if span <= threshold:
                 out[y, x] = _settle(shift[y, x], old[y, x], trust[y, x], threshold)

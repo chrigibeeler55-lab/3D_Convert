@@ -115,14 +115,29 @@ class _Process:
         self.proc.wait()
 
 
+def sample_frames(path: Path, info: VideoInfo, count: int, within: float) -> list[np.ndarray]:
+    """Einzelbilder, gleichmaessig verteilt ueber die ersten Sekunden des Videos."""
+    frames = []
+    for k in range(count):
+        reader = Reader(path, info, 1.0, start=min(info.duration, within) * (k + 0.5) / count)
+        try:
+            frame = next(iter(reader), None)
+        finally:
+            reader.kill()
+        if frame is not None:
+            frames.append(frame)
+    return frames
+
+
 class Reader(_Process):
-    def __init__(self, path: Path, info: VideoInfo, seconds: float | None):
+    def __init__(self, path: Path, info: VideoInfo, seconds: float | None, start: float = 0.0):
         self.shape = (info.height, info.width, 3)
         self.dtype = np.uint16 if info.ten_bit else np.uint8
         limit = ["-t", str(seconds)] if seconds else []
         source_range = "pc" if info.full_range else "tv"
         super().__init__(
-            [find_tool("ffmpeg"), "-v", "error", "-nostdin", "-noautorotate", "-i", str(path),
+            [find_tool("ffmpeg"), "-v", "error", "-nostdin", "-noautorotate",
+             *(["-ss", f"{start:.3f}"] if start else []), "-i", str(path),
              "-map", "0:v:0", *limit,
              "-vf", f"scale=in_color_matrix={_scale_matrix(info)}:in_range={source_range}:out_range=pc:{_FLAGS}",
              "-fps_mode", "cfr", "-r", str(info.fps),

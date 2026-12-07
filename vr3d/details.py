@@ -11,6 +11,8 @@ import math
 import cv2
 import numpy as np
 
+from .layers import Patch
+
 SIZE = 700                          # Ausschnitt in Pixeln (Vielfaches von 14)
 FOV = math.radians(36)
 PITCHES = (-36, -12, 12, 36)        # Blickhoehen in Grad
@@ -58,7 +60,7 @@ def _fit(x: np.ndarray, y: np.ndarray):
 def add_thin_objects(model, frame: np.ndarray, near: np.ndarray):
     """Ergaenzt die Tiefenkarte near (Augenhoehe / Entfernung) um duenne Gegenstaende.
 
-    Liefert die Tiefe und eine Karte (0..1) der fertig berechneten Lampenteile.
+    Liefert die Tiefe und die freigestellten Teile haengender Lampen.
     """
     if frame.dtype == np.uint16:
         frame = (frame >> 8).astype(np.uint8)
@@ -213,7 +215,7 @@ def _hanging_bars(result, near, mask, frame, ceiling, rods):
     """
     h, w = near.shape
     degree = h / 180
-    solid = np.zeros_like(near)
+    patches = []
     small = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
     for k in range(1, count):
@@ -228,8 +230,8 @@ def _hanging_bars(result, near, mask, frame, ceiling, rods):
             continue
         first, last = min(spans), max(spans)
         # Nur Stangen, die vom Balken bis zu einer Decke reichen
-        holding = [rod for rod in rods if rod[0] in spans and abs(rod[2] - spans[rod[0]][0]) < degree
-                   and ceiling[rod[1], rod[0]]]
+        holding = [rod for rod in rods if rod[0] in spans and ceiling[rod[1], rod[0]]
+                   and spans[rod[0]][0] - degree < rod[2] < spans[rod[0]][1] + degree]
         supports = [(x, depth) for x, _, _, _, depth in holding]
         wires = _find_wires(frame, near, ceiling, spans, [x for x, _ in supports])
         supports += [(x, depth) for x, _, depth in wires]
@@ -249,23 +251,137 @@ def _hanging_bars(result, near, mask, frame, ceiling, rods):
             a, b = np.linalg.lstsq(system, ys, rcond=None)[0]
         else:  # nur eine Aufhaengung: Balken quer zur Blickrichtung auf ihrer Tiefe
             a, b = supports[0][1] / math.cos(angle(supports[0][0])), 0.0
-        margin = max(1, round(0.1 * degree))
-        for x, (y0, y1) in spans.items():
-            depth = float(a * np.cos(angle(x)) + b * np.sin(angle(x)))
-            _fill(result, near, solid, x, x + 1, y0 - 2 * margin, y1 + margin, depth)
-        for x, rod_top, _, rod_wide, depth in holding:
-            half = rod_wide // 2 + margin
-            _fill(result, near, solid, x - half, x + half + 1, rod_top, spans[x][0], depth)
+        # Die Lampe wird eine eigene Ebene, der Hintergrund bekommt seine Tiefe zurueck
+        area = labels == k
+        for x, rod_top, bottom, rod_wide, depth in holding:
+            area[rod_top:bottom + 1, x - rod_wide - 1:x + rod_wide + 2] = True
+            patches.append(_line_patch(frame, x, rod_top, spans[x][0], depth, ceiling, rod_wide))
+            patches.append(_joint_patch(frame, patches[-1], spans[x][0] * frame.shape[1] / w, depth))
         for x, wire_top, depth in wires:
-            _fill(result, near, solid, x - margin, x + margin + 1, wire_top, spans[x][0], depth)
-    return result, cv2.GaussianBlur(solid, (3, 3), 0)
+            patches.append(_line_patch(frame, x, wire_top, spans[x][0], depth, ceiling, 1))
+        result[area] = near[area]
+        patches.append(_bar_patch(frame, w, spans, lambda x: a * np.cos(angle(x)) + b * np.sin(angle(x))))
+    return result, patches
 
 
-def _fill(result, near, solid, x0, x1, y0, y1, depth) -> None:
-    cols = np.arange(x0, x1) % near.shape[1]
-    y0, y1 = max(0, int(y0)), int(y1)
-    result[y0:y1, cols] = np.maximum(near[y0:y1, cols], depth)
-    solid[y0:y1, cols] = 1
+def _gray(part: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(part, cv2.COLOR_BGR2GRAY).astype(np.float32) * (255 / np.iinfo(part.dtype).max)
+
+
+def _line_patch(frame, x, top, bottom, depth, ceiling, wide) -> Patch:
+    """Stellt eine senkrechte Stange oder ein Seil auf den Pixel genau frei.
+
+    Das Querprofil wird vor der ruhigen Decke gemessen und gilt fuer die ganze Laenge.
+    """
+    scale = frame.shape[1] / ceiling.shape[1]
+    half = math.ceil((wide / 2 + 4) * scale)
+    left, y0, y1 = round((x + 0.5) * scale) - half, int(top * scale), int(bottom * scale)
+    part = _gray(frame[y0:y1][:, np.arange(left, left + 2 * half + 1) % frame.shape[1]])
+    rows = np.flatnonzero(ceiling[(np.arange(y0, y1) / scale).astype(int), x])
+    rows = rows[len(rows) // 3:] if len(rows) > 12 else np.arange(len(part))
+    sides = np.median(np.concatenate([part[:, :3], part[:, -3:]], axis=1), axis=1, keepdims=True)
+    profile = np.median((part - sides)[rows], axis=0)
+    core = int(np.argmax(np.abs(profile)))
+    strength = np.clip((profile / profile[core] - 0.15) / 0.6, 0, 1)
+    for step in (-1, 1):  # nur das zusammenhaengende Stueck um den Kern
+        i = core
+        while 0 <= i < len(strength) and strength[i] > 0:
+            i += step
+        strength[:i + 1 if step < 0 else 0] = 0
+        if step > 0:
+            strength[i:] = 0
+    alpha = np.repeat(strength[None].astype(np.float32), y1 - y0, axis=0)
+    return Patch(left, y0, alpha, np.full_like(alpha, depth))
+
+
+def _joint_patch(frame, rod, bar_top, depth) -> Patch:
+    """Uebergang zwischen Stange und Balken, z. B. ein Rohrbogen: dunkle (bzw. helle) Pixel,
+    die mit der Stange zusammenhaengen."""
+    unit = frame.shape[1] / 8000
+    reach, tall = round(22 * unit), round(26 * unit)
+    columns = np.flatnonzero(rod.alpha[0] > 0.5) + rod.x
+    left, y1 = columns[0] - reach, round(bar_top + 3 * unit)
+    y0 = y1 - tall
+    part = _gray(frame[y0:y1][:, np.arange(left, columns[-1] + reach + 1) % frame.shape[1]])
+    inside = slice(columns[0] - left, columns[-1] - left + 1)
+    around = np.median(part[:, np.r_[0:inside.start, inside.stop:part.shape[1]]], axis=1, keepdims=True)
+    contrast = part - around
+    sign = np.sign(np.median(contrast[:tall // 2, inside]))
+    strong = float(np.percentile(sign * contrast[:tall // 2, inside], 75))
+    similar = (sign * contrast > max(8.0, 0.4 * strong)).astype(np.uint8)
+    _, labels = cv2.connectedComponents(similar, connectivity=4)
+    own = np.unique(labels[:tall // 2, inside])
+    alpha = (np.isin(labels, own[own > 0])).astype(np.float32)
+    if strong < 8 or alpha.mean() > 0.5:
+        alpha[:] = 0  # nicht sicher zu trennen
+    return Patch(left, y0, alpha, np.full_like(alpha, depth))
+
+
+def _housing(part, top_edge, begin, end, width) -> np.ndarray:
+    """Hoehe eines dunklen Rohrs oder Gehaeuses direkt ueber der Leuchte, je Spalte."""
+    limit = round(0.0012 * width)  # rund 10 Pixel bei 8K
+    columns = np.arange(begin, end)
+    offsets = np.arange(1, 2 * limit + 1)
+    rows = np.clip(np.floor(top_edge[begin:end]).astype(int)[None] - offsets[:, None] + 1, 0, len(part) - 1)
+    # Streifen parallel zur Oberkante; laengs gemittelt verschwinden Maserung und Rauschen
+    strip = cv2.blur(part[rows, columns[None]], (round(0.006 * width) | 1, 1))
+    wall = np.median(strip[limit:], axis=0)
+    dark = strip[:limit] < wall - 6
+    tall = np.zeros(len(top_edge), np.float32)
+    start = np.argmax(dark, axis=0)
+    for i, x in enumerate(columns):
+        if not dark[:, i].any() or start[i] > 3:
+            continue
+        k = start[i]
+        while k < limit and dark[k, i]:
+            k += 1
+        tall[x] = k if k < limit else 0
+    size = round(0.008 * width) | 1
+    padded = np.pad(tall[begin:end], size // 2, mode="edge")
+    tall[begin:end] = np.median(np.lib.stride_tricks.sliding_window_view(padded, size), axis=1)
+    return tall
+
+
+def _bar_patch(frame, small_width, spans, depth_at) -> Patch:
+    """Stellt den Leuchtbalken frei: Ober- und Unterkante je Spalte, auf Bruchteile genau."""
+    scale = frame.shape[1] / small_width
+    first, last = min(spans), max(spans)
+    left, right = int((first - 2) * scale), int((last + 3) * scale)
+    y0 = int((min(y for y, _ in spans.values()) - 6) * scale)
+    y1 = int((max(y for _, y in spans.values()) + 6) * scale)
+    part = _gray(frame[y0:y1][:, np.arange(left, right) % frame.shape[1]])
+    known = sorted(spans)
+    columns = np.arange(left, right)
+    middle = np.interp(columns / scale - 0.5, known, [sum(spans[x]) / 2 for x in known]) * scale - y0
+    inner = part[np.clip(middle.round().astype(int), 0, len(part) - 1), np.arange(len(columns))]
+    color = np.median(inner)
+    edges = np.zeros((2, len(columns)), np.float32)
+    real = np.abs(inner - color) < 40
+    for i in np.flatnonzero(real):
+        m = int(round(middle[i]))
+        for side, step in enumerate((-1, 1)):
+            outside = np.median(part[:4, i] if side == 0 else part[-4:, i])
+            limit = (color + outside) / 2
+            y = m
+            while 0 < y < len(part) - 1 and (part[y, i] - limit) * (color - outside) > 0:
+                y += step
+            before, now = part[y - step, i], part[y, i]
+            edges[side, i] = y - step + step * (before - limit) / (before - now) if before != now else y
+    ends = np.flatnonzero(real)
+    begin, end = ends[0], ends[-1] + 1
+    for side in range(2):  # einzelne Ausreisser (Glanz, Aufhaengung) glaetten
+        row = cv2.medianBlur(edges[side:side + 1, begin:end].copy(), 5)
+        x = np.arange(end - begin)
+        fit = np.polyval(np.polyfit(x, row[0], 3), x)
+        good = np.abs(row[0] - fit) < 2 + 2 * np.median(np.abs(row[0] - fit))
+        fit = np.polyval(np.polyfit(x[good], row[0][good], 3), x)
+        edges[side, begin:end] = fit
+    edges[0] -= _housing(part, edges[0], begin, end, frame.shape[1])
+    rows = np.arange(len(part))[:, None]
+    alpha = np.clip(np.minimum(rows - edges[0] + 0.5, edges[1] - rows + 0.5), 0, 1).astype(np.float32)
+    alpha[:, :begin] = alpha[:, end:] = 0
+    near = np.repeat(np.round(depth_at(columns / scale), 3)[None].astype(np.float32), len(part), axis=0)
+    return Patch(left, y0, alpha, near)
 
 
 def _bar_rows(part: np.ndarray):

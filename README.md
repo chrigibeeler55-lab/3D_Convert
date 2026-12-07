@@ -36,6 +36,7 @@ Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 | `vr3d/depth.py` | 6 Ansichten, KI-Tiefe, Zusammensetzen, Glättung |
 | `vr3d/details.py` | dünne Gegenstände und Hängelampen samt Seilen nachrechnen |
 | `vr3d/people.py` | Personen finden, verfolgen und einzeln nachrechnen |
+| `vr3d/layers.py` | Personen und Lampen pixelgenau freistellen, Hintergrund dahinter ergänzen |
 | `vr3d/stereo.py` | Objektkanten, Stereo-Bilder, Lückenfüllung |
 | `vr3d/video.py` | Lesen und Schreiben mit FFmpeg |
 | `vr3d/image.py` | Bilder lesen und schreiben |
@@ -135,10 +136,11 @@ ffmpeg -i video_3D_TB_8K.mp4 -vf scale=5760:5760:flags=lanczos -c:v hevc_nvenc -
 
 ## Grenzen
 
-- Alle erkannten Personen werden einzeln berechnet, auch in einer Menge. Sehr kleine (unter 2,5° hoch,
-  rund 40 m entfernt) und fast ganz verdeckte Personen behalten die normale Tiefe.
+- Alle erkannten Personen werden einzeln berechnet, auch in einer Menge. Sehr kleine (unter 48 Pixel hoch,
+  in 8K rund 40 m, in 4K rund 22 m entfernt) und fast ganz verdeckte Personen behalten die normale Tiefe.
 - Die KI schätzt die Tiefe. Glas, Spiegelungen, Haare und feine Äste können Fehler zeigen.
-- Verdeckte Bereiche werden durch leichtes Dehnen des Hintergrunds daneben gefüllt, nicht neu erfunden.
+- Bei ruhiger Kamera steht hinter Personen der echte Hintergrund, sonst wird er aus der Umgebung ergänzt.
+- Andere verdeckte Bereiche werden durch leichtes Dehnen des Hintergrunds daneben gefüllt, nicht neu erfunden.
 - 10-Bit-Quellen bleiben nur mit H.265 in 10 Bit.
 
 Tests für Entwickler: `pip install pytest`, dann `python -m pytest tests`.

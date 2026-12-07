@@ -48,7 +48,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 from vr3d.image import IMAGE_TYPES, read_image, write_image
-from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe
+from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe, sample_frames
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 PICO_MAX_WIDTH = 5760        # Video
@@ -217,6 +217,12 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
 
     estimator = make_estimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING, THIN_OBJECTS_VIDEO)
     renderer = make_renderer(info.width, info.height)
+
+    if REFINE_PEOPLE:
+        from vr3d.layers import still_background
+
+        # Ruhige Kamera? Dann ist bekannt, wie es hinter den Personen aussieht.
+        renderer.backdrop.prior = still_background(sample_frames(source, info, 9, 60.0))
 
     stop = threading.Event()
     reader = writer = None

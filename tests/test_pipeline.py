@@ -18,6 +18,7 @@ convert_3d.THIN_OBJECTS_IMAGE = False
 convert_3d.REFINE_PEOPLE = False  # Tests ohne Download
 from vr3d.depth import Depth, DepthEstimator, PanoramaViews
 from vr3d.image import read_image, write_image
+from vr3d.layers import Front, cut_out
 from vr3d.people import People
 from vr3d.stereo import StereoRenderer, _render_eye
 from vr3d.video import ConvertError, _frame_rate, find_tool
@@ -182,14 +183,36 @@ def test_person_gets_head_back_and_poster_is_ignored():
         return depth
 
     people = People(lambda frame: [(box, 0.9)], zoomed)
-    result, solid = people(np.zeros((1000, 2000, 3), np.uint8), near)
-    assert result[465, 0] == pytest.approx(0.2, abs=0.01) and solid[465, -2] == 1
-    assert result[465, 100] == pytest.approx(0.05) and solid[465, 100] == 0
-    assert np.abs(np.diff(result[500])).max() < 0.05          # weicher Auslauf, kein harter Sprung
+    behind, value, cover, zone, fade = people(np.zeros((1000, 2000, 3), np.uint8), near)
+    assert value[465, 0] == pytest.approx(0.2, abs=0.01) and cover[465, -2] > 0.9 and fade[465, 0] == 1
+    assert behind[500, 0] == pytest.approx(0.05, abs=0.01)    # der Hintergrund behaelt seine Tiefe
+    assert cover[465, 60] == 0
 
     flat = np.full_like(near, 0.05)
     people = People(lambda frame: [(box, 0.9)], zoomed)
-    assert (people(np.zeros((1000, 2000, 3), np.uint8), flat)[0] == flat).all()
+    result = people(np.zeros((1000, 2000, 3), np.uint8), flat)
+    assert (result[0] == flat).all() and result[2].max() == 0
+
+
+def test_layer_moves_without_dragging_background():
+    """Rote Person vor gestreifter Wand: nur Rot wandert, die Streifen bleiben exakt stehen."""
+    h, w = 256, 512
+    wall = np.zeros((h, w, 3), np.uint8)
+    wall[:, ::8] = wall[:, 1::8] = 200
+    frame = wall.copy()
+    frame[100:160, 200:240] = (0, 0, 255)
+    cover = np.zeros((h, w), np.float32)
+    cover[99:161, 198:242] = 1                        # grober Umriss, 1 bis 2 Pixel zu gross
+    near = np.zeros((h, w), np.float32)
+    renderer = StereoRenderer(w, h, ipd_mm=64, eye_height=0.3, factor=1, fade_start=60, fade_end=80)
+    front = Front(cover, np.full_like(near, 0.6), np.ones_like(near))
+    renderer.backdrop.prior = (wall.copy(), np.ones((h, w), bool))
+    left = renderer.render(frame, Depth(near, front=front))[:h]
+    red = (left[130, :, 2] > 150) & (left[130, :, 0] < 60)
+    assert 38 <= red.sum() <= 43 and 203 <= np.flatnonzero(red)[0] <= 206
+    outside = np.r_[0:202, 250:w]
+    wrong = outside[(left[130, outside] != wall[130, outside]).any(axis=1)]
+    assert not len(wrong), wrong
 
 
 def test_hanging_lamp_rod_bar_and_hairline_wire():
@@ -212,12 +235,15 @@ def test_hanging_lamp_rod_bar_and_hairline_wire():
         lon, latitude, scale = details._rays(*next(tiles))
         return details._sample(truth, lon, latitude) / scale * 7
 
-    result, solid = details.add_thin_objects(zoomed, frame, near)
-    assert result[attach + 5:490, 1002] == pytest.approx(0.15, abs=0.01)   # Stange gerade
-    assert result[493, 952:1103] == pytest.approx(0.15, abs=0.01)          # Balken bis zu den Enden
-    assert result[attach + 5:490, 1100] == pytest.approx(0.15, abs=0.01)   # Seil
-    assert solid[450, 1100] > 0.9
+    result, patches = details.add_thin_objects(zoomed, frame, near)
     assert (result[:, 1200:] == near[:, 1200:]).all()
+    alpha, shift, _ = cut_out(Front(patches=patches), frame, lambda near: near)
+    rows = slice(2 * attach + 10, 970)
+    assert alpha[rows, 2000:2010].min() > 0.9 and alpha[rows, 1995:1999].max() == 0     # Stange, ohne Rand
+    assert alpha[rows, 2201].min() > 0.9 and alpha[rows, 2199].max() == 0               # Seil, 1 Pixel breit
+    assert alpha[982:990, 1902:2208].min() > 0.9 and alpha[995:, :].max() == 0          # Balken, ganze Laenge
+    for area in (shift[rows, 2000:2010], shift[rows, 2201], shift[985, 1902:2208]):
+        assert area == pytest.approx(0.15, abs=0.01)
 
 
 def test_frame_rate_prefers_clean_nominal_value():

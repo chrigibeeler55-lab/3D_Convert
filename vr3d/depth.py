@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from .details import add_thin_objects
+from .layers import Front
 
 PATCH = 14  # Depth Anything arbeitet in 14x14-Pixel-Kacheln
 
@@ -157,7 +158,8 @@ class Depth:
     near: np.ndarray                   # Augenhoehe / Entfernung: 0 = unendlich, 1 = eine Augenhoehe weit
     motion: np.ndarray | None = None   # Verschiebung zum vorherigen Bild in Pixeln
     trust: np.ndarray | None = None    # 0..1: Wie sicher ist diese Verschiebung?
-    people: np.ndarray | None = None   # 0..1: Person samt Umgebung (fertig geglaettet)
+    people: np.ndarray | None = None   # 0..1: Person samt Umgebung (nicht nachschaerfen)
+    front: Front | None = None         # freigestellte Personen und Lampen
 
 
 class DepthEstimator:
@@ -190,19 +192,17 @@ class DepthEstimator:
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         if self.prev_gray is not None and self._is_cut(gray):
             self.reset()
-        depth, lamps = self._normalize(depth), None
+        depth, lamps = self._normalize(depth), []
         if self.details:
             depth, lamps = add_thin_objects(self.model, frame, depth)
         motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:
             depth, motion, trust = self._smooth(depth, gray)
         self.prev_depth, self.prev_gray = depth, gray
-        solid = None
+        zone = cover = value = fade = None
         if self.people:
-            depth, solid = self.people(frame, depth, motion, trust)
-        if lamps is not None:
-            solid = lamps if solid is None else np.maximum(solid, lamps)
-        return Depth(depth, motion, trust, solid)
+            depth, value, cover, zone, fade = self.people(frame, depth, motion, trust)
+        return Depth(depth, motion, trust, zone, Front(cover, value, fade, lamps))
 
     def _is_cut(self, gray: np.ndarray) -> bool:
         """Szenenschnitt? Dann darf nicht mit dem alten Bild gemischt werden."""
