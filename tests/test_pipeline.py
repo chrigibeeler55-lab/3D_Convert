@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import convert_3d
 from vr3d.depth import Depth, DepthEstimator, PanoramaViews
+from vr3d.image import read_image, write_image
 from vr3d.stereo import StereoRenderer, _render_eye
 from vr3d.video import ConvertError, _frame_rate, find_tool
 
@@ -140,6 +141,18 @@ def test_full_conversion(tmp_path, codec, pix_fmt, expected):
     side = {k: v for entry in video["side_data_list"] for k, v in entry.items()}
     assert side["projection"] == "equirectangular" and side["type"] == "top and bottom"
     assert len(list(tmp_path.iterdir())) == 2  # keine Reste
+
+
+@pytest.mark.parametrize("suffix, dtype", [(".jpg", np.uint8), (".png", np.uint16)])
+def test_image(tmp_path, monkeypatch, suffix, dtype):
+    monkeypatch.setattr(convert_3d, "IMAGE_DEPTH_DETAIL", 224)
+    source = tmp_path / f"Küche 1{suffix}"
+    write_image(source, np.full((512, 1024, 3), np.iinfo(dtype).max // 2, dtype))
+    fake_model.calls = 0
+    target = convert_3d.convert(source, fake_model)
+    assert target.name == f"Küche 1_3D_TB_1024x1024{suffix}"
+    result = read_image(target)
+    assert result.shape == (1024, 1024, 3) and result.dtype == dtype
 
 
 def test_pico_profile_limits_size(tmp_path, monkeypatch):

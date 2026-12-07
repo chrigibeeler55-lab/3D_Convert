@@ -37,13 +37,13 @@ class App:
         self.cancel = threading.Event()
         self.busy = False
 
-        action = "360°-Videos hierher ziehen\noder klicken" if self.drop_works else "Klicken und\n360°-Videos auswählen"
+        action = "360°-Videos oder -Bilder hierher ziehen\noder klicken" if self.drop_works else "Klicken und 360°-Videos\noder -Bilder auswählen"
         self.area = tk.Label(self.root, text=action, font=("", 17), bg="#1f3a5f", fg="white",
                              height=5, cursor="hand2")
         self.area.pack(fill="x", padx=14, pady=(14, 8))
         self.area.bind("<Button-1>", lambda _: self.add(filedialog.askopenfilenames(
             title="360°-Videos auswählen",
-            filetypes=[("Videos", "*.mp4 *.mov *.mkv *.m4v *.webm *.avi"), ("Alle Dateien", "*")])))
+            filetypes=[("Videos und Bilder", "*.mp4 *.mov *.mkv *.m4v *.webm *.avi *.jpg *.jpeg *.png *.tif *.tiff *.webp"), ("Alle Dateien", "*")])))
         if self.drop_works:
             self.area.drop_target_register(DND_FILES)
             self.area.dnd_bind("<<Drop>>", lambda e: self.add(self.root.tk.splitlist(e.data)))

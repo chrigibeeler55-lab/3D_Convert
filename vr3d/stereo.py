@@ -219,7 +219,7 @@ def _render_eye(img, shift, out, mirrored, limit):
     Sonderfall. Das rechte Auge nutzt denselben Code mit gespiegeltem x.
 
       1. Vorwaerts projizieren; bei Ueberlappung gewinnt das naehere Objekt.
-      2. Aufgedeckte Luecken mit gespiegelter HINTERGRUND-Textur fuellen.
+      2. Aufgedeckte Luecken durch Dehnen des HINTERGRUNDS fuellen.
       3. Farben aus dem Original holen (Lanczos mit 8 Pixeln, erhaelt feine Details).
     """
     height, width = shift.shape
@@ -269,29 +269,40 @@ def _render_eye(img, shift, out, mirrored, limit):
         start = 0
         while start < width and best[start] < 0:
             start += 1
-        edge, hole, usable = start, 0, 1
-        for k in range(1, width):
-            i = (start + k) % width
-            if best[i] >= 0:
-                edge, hole = i, 0
+        stretch = np.empty(128, np.float64)
+        k = 1
+        while k < width:
+            if best[(start + k) % width] >= 0:
+                k += 1
                 continue
-            if hole == 0:  # Wie viele Hintergrundpixel stehen zur Verfuegung?
-                usable = 1
-                while usable < 128:
-                    j = (edge - usable) % width
-                    if best[j] < 0 or best[j] - best[edge] > 3.0:  # naeheres Objekt
-                        break
-                    usable += 1
-            # Textur hin und her spiegeln: 0 1 2 .. n-1 n-1 .. 2 1 0 0 1 ..
-            # Die zwei Pixel direkt am Objekt auslassen, sie enthalten Mischfarben.
-            skip = min(2, usable - 1)
-            j = hole % (2 * (usable - skip))
-            if j >= usable - skip:
-                j = 2 * (usable - skip) - 1 - j
-            j += skip
-            source[i] = source[(edge - j) % width]
-            best[i] = best[edge]  # darf spaeteren Luecken als Hintergrund dienen
-            hole += 1
+            edge = (start + k - 1) % width
+            hole = 1
+            while k + hole < width and best[(start + k + hole) % width] < 0:
+                hole += 1
+            # Den Hintergrund neben der Luecke leicht dehnen, bis er sie bedeckt. Das bleibt
+            # (anders als kopierte Textur) auch bei bewegten Objekten ruhig.
+            wanted = min(2 * hole + 4, 128)
+            usable = 1
+            while usable < wanted:
+                j = (edge - usable) % width
+                if best[j] < 0 or best[j] - best[edge] > 1.0:  # naeheres Objekt
+                    break
+                usable += 1
+            for n in range(usable):
+                stretch[n] = source[(edge - usable + 1 + n) % width]
+            total = usable + hole
+            for n in range(total):
+                q = n * (usable - 1) / (total - 1)
+                a = int(q)
+                b = min(a + 1, usable - 1)
+                i = (edge - usable + 1 + n) % width
+                if abs(stretch[b] - stretch[a]) < 2.5:
+                    source[i] = stretch[a] + (q - a) * (stretch[b] - stretch[a])
+                else:  # Bildnaht oder Tiefensprung: nicht dazwischen abtasten
+                    source[i] = stretch[a] if q - a < 0.5 else stretch[b]
+                if n >= usable:
+                    best[i] = best[edge]
+            k += hole
 
         # 3. Farben abtasten (ganzzahlige Positionen bleiben exakt)
         columns = np.empty(TAPS, np.int64)

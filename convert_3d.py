@@ -18,6 +18,7 @@ POLE_FADE_START = 60.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D n
 POLE_FADE_END = 85.0      # ... und ist hier komplett aus
 
 # --- KI-Tiefe ---
+IMAGE_DEPTH_DETAIL = 1022 # dasselbe fuer Einzelbilder (hier zaehlt die Zeit kaum)
 DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"  # oder ...-Base-hf / ...-Large-hf
 DEPTH_DETAIL = 756        # Breite jeder der 6 KI-Ansichten: 518 = schnell, 756 = fein, 1022 = sehr fein
 TEMPORAL_SMOOTHING = 0.85 # 0 = aus, 0.85 = normal, 0.93 = sehr ruhig
@@ -43,10 +44,12 @@ from pathlib import Path
 
 from tqdm import tqdm
 
+from vr3d.image import IMAGE_TYPES, read_image, write_image
 from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
-PICO_MAX_WIDTH = 5760
+PICO_MAX_WIDTH = 5760        # Video
+PICO_MAX_IMAGE_WIDTH = 8192  # Einzelbild
 _END = object()
 
 
@@ -54,13 +57,13 @@ class Cancelled(Exception):
     """Der Benutzer hat abgebrochen."""
 
 
-def output_path(source: Path, width: int, height: int, test: bool) -> Path:
+def output_path(source: Path, width: int, height: int, test: bool, suffix: str = ".mp4") -> Path:
     """Zielname neben dem Original. Vorhandene Dateien werden nie ueberschrieben."""
     size = "8K" if width == 7680 else f"{width}x{height * 2}"
     stem = f"{source.stem}{'_TEST' if test else ''}_3D_TB_{size}"
-    path, number = source.with_name(f"{stem}.mp4"), 2
+    path, number = source.with_name(f"{stem}{suffix}"), 2
     while path.exists():
-        path, number = source.with_name(f"{stem}_{number}.mp4"), number + 1
+        path, number = source.with_name(f"{stem}_{number}{suffix}"), number + 1
     return path
 
 
@@ -68,16 +71,24 @@ def check_input(source: Path):
     if source.suffix.lower() in {".insv", ".360"}:
         raise ConvertError("Das ist eine Kamera-Rohdatei. Bitte zuerst in Insta360 Studio als "
                            "360-Grad-Video (MP4, 7680x3840) exportieren.")
-    if source.suffix.lower() not in VIDEO_TYPES:
+    if source.suffix.lower() == ".insp":
+        raise ConvertError("Das ist ein Kamera-Rohbild. Bitte zuerst in Insta360 Studio als "
+                           "360-Grad-Bild (JPG) exportieren.")
+    if source.suffix.lower() not in VIDEO_TYPES | IMAGE_TYPES:
         raise ConvertError(f"Dateityp {source.suffix or '(ohne Endung)'} wird nicht unterstuetzt.")
     if not source.is_file():
         raise ConvertError("Datei nicht gefunden.")
-    info = probe(source)
-    # Manche Dateien sind leicht gestaucht (z. B. 3840x2048), zeigen aber die volle Kugel.
-    if not 1.8 <= info.width / info.height <= 2.2 or info.width % 2 or info.height % 2:
-        raise ConvertError(f"{info.width}x{info.height} ist kein 360-Grad-Mono-Video. Erwartet wird "
-                           "ein Seitenverhaeltnis von etwa 2:1, z. B. 7680x3840.")
+    info = None if source.suffix.lower() in IMAGE_TYPES else probe(source)
+    if info:
+        check_shape(info.width, info.height)
     return info
+
+
+def check_shape(width: int, height: int) -> None:
+    # Manche Dateien sind leicht gestaucht (z. B. 3840x2048), zeigen aber die volle Kugel.
+    if not 1.8 <= width / height <= 2.2 or width % 2 or height % 2:
+        raise ConvertError(f"{width}x{height} ist keine 360-Grad-Mono-Aufnahme. Erwartet wird "
+                           "ein Seitenverhaeltnis von etwa 2:1, z. B. 7680x3840.")
 
 
 def _stage(items, stop: threading.Event, work=None):
@@ -128,18 +139,46 @@ def load_depth_model():
     return model
 
 
+def make_renderer(width: int, height: int):
+    from vr3d.stereo import StereoRenderer
+
+    return StereoRenderer(
+        width, height, ipd_mm=IPD_MM, eye_height=EYE_HEIGHT_M, factor=PARALLAX_FACTOR,
+        fade_start=POLE_FADE_START, fade_end=POLE_FADE_END,
+        sharpness=SHARPNESS, max_degrees=MAX_PARALLAX_DEG)
+
+
+def convert_image(source: Path, model, codec: str) -> Path:
+    """Wandelt ein einzelnes 360-Grad-Bild um. JPG bleibt JPG, PNG und TIFF bleiben verlustfrei."""
+    import cv2
+    from vr3d.depth import DepthEstimator
+
+    image = read_image(source)
+    height, width = image.shape[:2]
+    check_shape(width, height)
+    stereo = make_renderer(width, height).render(image, DepthEstimator(model, IMAGE_DEPTH_DETAIL, 0)(image))
+    if codec == "pico" and width > PICO_MAX_IMAGE_WIDTH:
+        height, width = round(height * PICO_MAX_IMAGE_WIDTH / width), PICO_MAX_IMAGE_WIDTH
+        stereo = cv2.resize(stereo, (width, height * 2), interpolation=cv2.INTER_AREA)
+    suffix = source.suffix.lower() if source.suffix.lower() in {".png", ".tif", ".tiff"} else ".jpg"
+    target = output_path(source, width, height, False, suffix)
+    write_image(target, stereo)
+    return target
+
+
 def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | None = None,
             on_progress=None, cancel: threading.Event | None = None) -> Path:
-    """Wandelt ein Video um und gibt den Pfad der fertigen Datei zurueck.
+    """Wandelt ein Video oder Bild um und gibt den Pfad der fertigen Datei zurueck.
 
     on_progress(fertige_frames, alle_frames, restsekunden) ist fuer das Fenster gedacht.
     """
     from vr3d.depth import DepthEstimator
     from vr3d.metadata import inject_360_top_bottom
-    from vr3d.stereo import StereoRenderer
 
     source = Path(source).resolve()
     info = check_input(source)
+    if info is None:
+        return convert_image(source, model, codec)
     if info.width != 7680:
         print(f"Hinweis: Das Original hat {info.width}x{info.height}. Es wird nicht hochskaliert, "
               f"das 3D-Video bekommt {info.width}x{info.height * 2}.", flush=True)
@@ -162,10 +201,7 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
     partial = target.with_name(f"{target.stem}.unfertig-{os.getpid()}.mp4")
 
     estimator = DepthEstimator(model, DEPTH_DETAIL, TEMPORAL_SMOOTHING)
-    renderer = StereoRenderer(
-        info.width, info.height, ipd_mm=IPD_MM, eye_height=EYE_HEIGHT_M, factor=PARALLAX_FACTOR,
-        fade_start=POLE_FADE_START, fade_end=POLE_FADE_END,
-        sharpness=SHARPNESS, max_degrees=MAX_PARALLAX_DEG)
+    renderer = make_renderer(info.width, info.height)
 
     stop = threading.Event()
     reader = writer = None
@@ -241,7 +277,7 @@ def main() -> int:
                 print(f"FEHLER: {error}", flush=True)
     finally:
         keep_awake(False)
-    print(f"\n{len(args.videos) - failed} von {len(args.videos)} Videos erfolgreich.")
+    print(f"\n{len(args.videos) - failed} von {len(args.videos)} Dateien erfolgreich.")
     return 1 if failed else 0
 
 

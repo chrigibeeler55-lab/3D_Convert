@@ -1,7 +1,7 @@
 # 3D_Convert
 
-Wandelt 360°-Mono-Videos (z. B. Insta360, 7680×3840) lokal per KI-Tiefenschätzung in
-360°-3D-Videos um: Top-Bottom, 7680×7680, linkes Auge oben, ohne Ton.
+Wandelt 360°-Mono-Videos und -Bilder (z. B. Insta360, 7680×3840) lokal per KI-Tiefenschätzung in
+360°-3D um: Top-Bottom, 7680×7680, linkes Auge oben, ohne Ton.
 
 ## Architektur
 
@@ -34,6 +34,7 @@ Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 | `vr3d/depth.py` | 6 Ansichten, KI-Tiefe, Zusammensetzen, Glättung |
 | `vr3d/stereo.py` | Objektkanten, Stereo-Bilder, Lückenfüllung |
 | `vr3d/video.py` | Lesen und Schreiben mit FFmpeg |
+| `vr3d/image.py` | Bilder lesen und schreiben |
 | `vr3d/metadata.py` | Google Spatial Media Metadata (V1 und V2) |
 
 ## Installation (einmalig)
@@ -63,6 +64,10 @@ Insta360-Dateien (`.insv`) zuerst in Insta360 Studio als **360°-Video, 7680×38
 
 Das Ergebnis `NAME_3D_TB_8K.mp4` liegt neben dem Original. Vorhandene Dateien werden nicht
 überschrieben. Andere Auflösungen werden nicht hochskaliert und heißen z. B. `NAME_3D_TB_5760x5760.mp4`.
+
+**360°-Bilder** (JPG, PNG, TIFF, WebP) gehen genauso: Datei auf den Starter ziehen. Ergebnis ist z. B.
+`NAME_3D_TB_8K.jpg`. Für 3D-Fotos gibt es keine einheitlichen Metadaten, im Player deshalb
+„360° / 3D / Top-Bottom“ wählen, falls er es nicht am Namen erkennt.
 
 **Vor langen Videos immer zuerst „Nur 5 Sekunden testen“ anhaken** und in der Brille prüfen.
 Eine abgebrochene Umwandlung beginnt wieder von vorn.
@@ -126,7 +131,7 @@ ffmpeg -i video_3D_TB_8K.mp4 -vf scale=5760:5760:flags=lanczos -c:v hevc_nvenc -
 ## Grenzen
 
 - Die KI schätzt die Tiefe. Glas, Spiegelungen, Haare und feine Äste können Fehler zeigen.
-- Verdeckte Bereiche werden aus dem Hintergrund daneben ergänzt, nicht neu erfunden.
+- Verdeckte Bereiche werden durch leichtes Dehnen des Hintergrunds daneben gefüllt, nicht neu erfunden.
 - 10-Bit-Quellen bleiben nur mit H.265 in 10 Bit.
 
 Tests für Entwickler: `pip install pytest`, dann `python -m pytest tests`.
