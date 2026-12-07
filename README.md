@@ -80,9 +80,9 @@ Umschalten im Fenster oder dauerhaft mit `CODEC = "h265"` in `convert_3d.py`.
 
 | Einstellung | Wirkung |
 |---|---|
-| `PARALLAX_FACTOR` | 3D-Stärke: 0.5 dezent, 1.0 natürlich, 1.5 kräftig |
+| `PARALLAX_FACTOR` | 3D-Stärke: 0.5 dezent, 1.0 natürlich, 2.0 kräftig (für weite Aussenaufnahmen) |
 | `IPD_MM` | Augenabstand |
-| `NEAR_DISTANCE_M` | Entfernung des nächsten Objekts; kleiner = mehr 3D |
+| `NEAR_DISTANCE_M` | Entfernung des nächsten Objekts, draussen meist die Kamerahöhe über dem Boden; kleiner = mehr 3D |
 | `TEMPORAL_SMOOTHING` | höher = weniger Flackern |
 | `DEPTH_WIDTH` | 2048 für feinere Tiefe, langsamer |
 | `GUIDE_COLOR` | `True` = genauere Kanten, langsamer |

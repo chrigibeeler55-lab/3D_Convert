@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert_3d
 from vr3d.depth import DepthEstimator, unwrap_blend, wrap_pad
 from vr3d.stereo import StereoRenderer, _render_eye
-from vr3d.video import ConvertError, find_tool
+from vr3d.video import ConvertError, _frame_rate, find_tool
 
 
 def eyes(img, shift):
@@ -112,6 +113,12 @@ def test_full_conversion(tmp_path, codec, pix_fmt, expected):
     side = {k: v for entry in video["side_data_list"] for k, v in entry.items()}
     assert side["projection"] == "equirectangular" and side["type"] == "top and bottom"
     assert len(list(tmp_path.iterdir())) == 2  # keine Reste
+
+
+def test_frame_rate_prefers_clean_nominal_value():
+    assert _frame_rate("25688000/857123", "30000/1001") == Fraction(30000, 1001)
+    assert _frame_rate("24/1", "90000/1") == 24
+    assert _frame_rate("0/0", "25/1") == 25
 
 
 def test_output_name_and_bad_input(tmp_path):

@@ -50,6 +50,18 @@ class VideoInfo:
         return max(1, round(self.duration * self.fps))
 
 
+def _frame_rate(average: str | None, nominal: str | None) -> Fraction:
+    """Nimmt die saubere Nennrate (z. B. 30000/1001), wenn sie zum Durchschnitt passt."""
+    def parse(text):
+        top, _, bottom = (text or "0/0").partition("/")
+        return Fraction(int(top), int(bottom)) if int(bottom or 0) and int(top) else None
+
+    average, nominal = parse(average), parse(nominal)
+    if average and nominal and abs(nominal / average - 1) > 0.005:
+        return average
+    return nominal or average or Fraction(30)
+
+
 def probe(path: Path) -> VideoInfo:
     result = subprocess.run(
         [find_tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
@@ -60,9 +72,7 @@ def probe(path: Path) -> VideoInfo:
     video = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
     if video is None:
         raise ConvertError("Die Datei enthaelt kein Video.")
-    rate = video.get("avg_frame_rate", "0/0")
-    if rate in ("0/0", "0/1"):
-        rate = video.get("r_frame_rate", "30/1")
+    fps = _frame_rate(video.get("avg_frame_rate"), video.get("r_frame_rate"))
     pix_fmt = video.get("pix_fmt", "yuv420p")
 
     def color(key: str) -> str:
@@ -70,7 +80,7 @@ def probe(path: Path) -> VideoInfo:
         return "bt709" if value in ("unknown", "unspecified", "reserved") else value
 
     return VideoInfo(
-        width=video["width"], height=video["height"], fps=Fraction(rate),
+        width=video["width"], height=video["height"], fps=fps,
         duration=float(video.get("duration") or data["format"].get("duration") or 0),
         ten_bit="10" in pix_fmt or "12" in pix_fmt,
         matrix=color("color_space"), primaries=color("color_primaries"),

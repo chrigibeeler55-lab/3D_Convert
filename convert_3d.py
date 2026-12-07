@@ -11,7 +11,7 @@ from __future__ import annotations
 
 # --- 3D-Effekt ---
 IPD_MM = 64.0             # Augenabstand in Millimetern
-PARALLAX_FACTOR = 1.0     # Staerke: 0.5 = dezent, 1.0 = natuerlich, 1.5 = kraeftig
+PARALLAX_FACTOR = 1.0     # Staerke: 0.5 = dezent, 1.0 = natuerlich, 2.0 = kraeftig
 NEAR_DISTANCE_M = 1.5     # Angenommene Entfernung des naechsten Objekts in Metern
 POLE_FADE_START = 50.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D nach ...
 POLE_FADE_END = 80.0      # ... und ist hier komplett aus
@@ -46,7 +46,7 @@ from tqdm import tqdm
 
 from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe
 
-VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm"}
+VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 _END = object()
 
 
@@ -73,9 +73,10 @@ def check_input(source: Path):
     if not source.is_file():
         raise ConvertError("Datei nicht gefunden.")
     info = probe(source)
-    if info.width != info.height * 2:
+    # Manche Dateien sind leicht gestaucht (z. B. 3840x2048), zeigen aber die volle Kugel.
+    if not 1.8 <= info.width / info.height <= 2.2 or info.width % 2 or info.height % 2:
         raise ConvertError(f"{info.width}x{info.height} ist kein 360-Grad-Mono-Video. Erwartet wird "
-                           "ein Seitenverhaeltnis von 2:1, z. B. 7680x3840.")
+                           "ein Seitenverhaeltnis von etwa 2:1, z. B. 7680x3840.")
     return info
 
 

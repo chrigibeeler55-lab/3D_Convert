@@ -43,7 +43,7 @@ class App:
         self.area.pack(fill="x", padx=14, pady=(14, 8))
         self.area.bind("<Button-1>", lambda _: self.add(filedialog.askopenfilenames(
             title="360°-Videos auswählen",
-            filetypes=[("Videos", "*.mp4 *.mov *.mkv *.m4v *.webm"), ("Alle Dateien", "*")])))
+            filetypes=[("Videos", "*.mp4 *.mov *.mkv *.m4v *.webm *.avi"), ("Alle Dateien", "*")])))
         if self.drop_works:
             self.area.drop_target_register(DND_FILES)
             self.area.dnd_bind("<<Drop>>", lambda e: self.add(self.root.tk.splitlist(e.data)))
