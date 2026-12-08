@@ -117,6 +117,14 @@ class DepthPaint:
             self.redo_steps.clear()
         self.stroke = None
 
+    def replace(self, rows, cols, mask, value) -> None:
+        """Ersetzt die Tiefe unter der Maske in einem Schritt (Werkzeug Reparieren)."""
+        self.stroke = {}
+        grid = np.ix_(rows, cols)
+        before, _ = self._stroke_state(rows, cols, grid)
+        self.near[grid] = np.where(mask, value, before)
+        self.end()
+
     # --- Rueckgaengig, Pipette, Ergebnis --------------------------------------------
 
     def _swap(self, source: list, other: list) -> bool:

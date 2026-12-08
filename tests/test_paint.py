@@ -1,7 +1,9 @@
 import sys
 from pathlib import Path
 
+import cv2
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from vr3d.paint import DepthPaint, load_edit, save_edit
@@ -185,3 +187,52 @@ def test_heal_removes_steps_inside_surfaces_but_keeps_object_edges():
     assert np.abs(np.diff(healed[380:420, 100])).max() < 0.05
     np.testing.assert_allclose(healed[460:590, 910:990], 1.1)
     np.testing.assert_allclose(healed[460:590, 850:890], 0.6)
+
+
+def test_repair_restores_circled_area_from_its_surroundings():
+    from vr3d.repair import repair
+
+    h, w = 500, 1000
+    image, near = np.full((h, w, 3), 200, np.uint8), np.full((h, w), 0.3, np.float32)
+    image[:, 400:] = 60                       # links helle Wand, rechts dunkler Schrank davor
+    near[:, 400:] = 0.8
+    broken = near.copy()
+    broken[220:280, 380:430] = 1.5
+    angle = np.linspace(0, 2 * np.pi, 40)
+    circle = np.c_[403 + 60 * np.cos(angle), 250 + 60 * np.sin(angle)]
+    rows, cols, mask, results = repair(image, broken, circle)
+    names = [name for name, _ in results]
+    assert names == ["Umgebung", "Glatt"]     # ohne Modell keine KI-Variante
+    wanted = near[np.ix_(rows, cols)]
+    assert np.abs(results[0][1] - wanted).max(axis=0)[mask.any(axis=0)].mean() < 0.02
+    paint = DepthPaint(image, broken)
+    paint.replace(rows, cols, mask, results[0][1])
+    assert np.abs(paint.near - near).mean() < 1e-3
+    assert paint.undo() and np.array_equal(paint.near, broken)
+    # Kreis ueber die Bildnaht, zu kleiner und zu grosser Kreis
+    rows, cols, mask, results = repair(image, near, np.c_[40 * np.cos(angle), 250 + 40 * np.sin(angle)])
+    assert {0, w - 1} <= set(cols)
+    assert repair(image, near, [(5, 5), (6, 6)]) is None
+    with pytest.raises(ValueError):
+        repair(image, near, np.c_[500 + 450 * np.cos(angle), 250 + 100 * np.sin(angle)])
+
+
+def test_repair_with_model_keeps_objects_inside_the_circle():
+    from vr3d.repair import repair
+
+    h, w = 1000, 2000
+    image = np.full((h, w, 3), 190, np.uint8)
+    cv2.circle(image, (1000, 500), 30, (30, 30, 30), -1)
+    near = np.full((h, w), 0.5, np.float32)   # runde Wand, im Kreis fehlt die Kugel davor
+    angle = np.linspace(0, 2 * np.pi, 40)
+
+    def model(view):                          # Entfernung ohne festen Massstab
+        xx = np.arange(view.shape[1])[None]
+        wall = 2 / np.hypot((xx - 378) / 378 * np.tan(np.radians(12)), 1)
+        return np.where(view.mean(axis=2) < 110, 1.0, wall).astype(np.float32) * 3
+
+    rows, cols, mask, results = repair(image, near, np.c_[1000 + 60 * np.cos(angle), 500 + 60 * np.sin(angle)], model)
+    assert results[0][0] == "KI"
+    value = np.where(mask, results[0][1], 0.5)
+    middle = value[len(rows) // 2, len(cols) // 2]
+    assert middle > 0.8 and abs(value[5, 5] - 0.5) < 0.02

@@ -1,6 +1,7 @@
 """Tiefen-Editor: Tiefenkarte vor dem Rechnen mit Stift und Pipette korrigieren."""
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
@@ -9,6 +10,8 @@ import numpy as np
 
 from vr3d.paint import DepthPaint, colorize, to_meters
 
+MAX_PEN = 2000
+LASSO_HELP = "Reparieren: Fehler mit gedrückter linker Maustaste einkreisen, mit etwas Abstand rundherum.   |   "
 HELP = ("Linke Maustaste: malen   |   Rechte Maustaste ziehen: verschieben   |   Mausrad: Zoom   |   "
         "Strg+Mausrad oder + / −: Stiftgrösse   |   Alt+Klick: Pipette   |   Strg+Z: Rückgängig")
 
@@ -41,6 +44,7 @@ class DepthEditor:
         self.scale, self.center = None, [near.shape[1] / 2, near.shape[0] / 2]  # Bildschirm- je Bildpixel
         self.last = self.grab = self.mouse = self.picture = self.pending = None
         self.wiggle = self.limits = None
+        self.lasso, self.working, self.model, self.offer = None, False, None, None
         self.target = 0.4
         self.duration = duration
         self._controls()
@@ -48,7 +52,8 @@ class DepthEditor:
         self.canvas.pack(fill="both", expand=True)
         self.item = self.canvas.create_image(0, 0, anchor="nw")
         self.ring = self.canvas.create_oval(0, 0, 0, 0, outline="white", width=2)
-        self.status = ttk.Label(self.window, text=HELP)
+        self.loop = self.canvas.create_line(0, 0, 0, 0, fill="#ffffff", width=3, state="hidden")
+        self.status = ttk.Label(self.window, text=LASSO_HELP + HELP)
         self.status.pack(fill="x", padx=8, pady=3)
         self._bindings()
 
@@ -57,8 +62,8 @@ class DepthEditor:
     def _controls(self) -> None:
         bar = ttk.Frame(self.window)
         bar.pack(fill="x", padx=8, pady=(8, 2))
-        self.tool = tk.StringVar(value="naeher")
-        for value, text in (("naeher", "+ Näher"), ("weiter", "− Weiter"), ("pipette", "Pipette"),
+        self.tool = tk.StringVar(value="reparieren")
+        for value, text in (("reparieren", "Reparieren (einkreisen)"), ("naeher", "+ Näher"), ("weiter", "− Weiter"), ("pipette", "Pipette"),
                             ("farbe", "Mit Pipetten-Tiefe malen"), ("original", "Radierer")):
             ttk.Radiobutton(bar, text=text, value=value, variable=self.tool, style="Toolbutton").pack(side="left", padx=2)
         self.swatch = tk.Label(bar, text="", width=9, relief="solid", bd=1)
@@ -66,15 +71,18 @@ class DepthEditor:
         tk.Button(bar, text="Berechnen", command=self.finish, bg="#1f7a3d", fg="white", activebackground="#2a9a4f",
                   activeforeground="white", relief="flat", padx=18, pady=5, font=("", 11, "bold"),
                   cursor="hand2").pack(side="right", padx=(8, 2))
+        bar = ttk.Frame(self.window)
+        bar.pack(fill="x", padx=8, pady=2)
+        self.variant = ttk.Button(bar, text="Andere Variante", command=self.next_variant, state="disabled")
+        self.variant.pack(side="left", padx=2)
+        ttk.Button(bar, text="Rückgängig", command=self.undo).pack(side="left", padx=(14, 2))
+        ttk.Button(bar, text="Wiederholen", command=self.redo).pack(side="left", padx=2)
+        self.preview = ttk.Button(bar, text="3D-Vorschau", command=self.toggle_preview)
+        self.preview.pack(side="left", padx=(14, 2))
+        ttk.Button(bar, text="Ganzes Bild", command=self.fit).pack(side="left", padx=2)
+        ttk.Button(bar, text="Abbrechen", command=self.cancel).pack(side="right", padx=2)
         if self.duration:
             ttk.Button(bar, text="Weitere Stelle ...", command=self.another).pack(side="right", padx=2)
-        ttk.Button(bar, text="Abbrechen", command=self.cancel).pack(side="right", padx=2)
-        ttk.Button(bar, text="Wiederholen", command=self.redo).pack(side="right", padx=2)
-        ttk.Button(bar, text="Rückgängig", command=self.undo).pack(side="right", padx=2)
-
-        self.preview = ttk.Button(bar, text="3D-Vorschau", command=self.toggle_preview)
-        self.preview.pack(side="right", padx=(2, 14))
-        ttk.Button(bar, text="Ganzes Bild", command=self.fit).pack(side="right", padx=2)
 
         bar = ttk.Frame(self.window)
         bar.pack(fill="x", padx=8, pady=(2, 6))
@@ -82,10 +90,10 @@ class DepthEditor:
         self.tolerance, self.only_color = tk.DoubleVar(value=25), tk.BooleanVar(value=False)
         ttk.Label(bar, text="Stift").pack(side="left")
         # Regler mit feiner Abstufung bei kleinen Stiften, dazu die genaue Zahl
-        self.slider = ttk.Scale(bar, from_=0, to=1, length=110, command=lambda v: self.set_size(400 ** float(v)))
+        self.slider = ttk.Scale(bar, from_=0, to=1, length=110, command=lambda v: self.set_size(MAX_PEN ** float(v)))
         self.slider.pack(side="left", padx=4)
         self.pixels = tk.StringVar()
-        box = ttk.Spinbox(bar, from_=1, to=400, width=4, textvariable=self.pixels,
+        box = ttk.Spinbox(bar, from_=1, to=MAX_PEN, width=5, textvariable=self.pixels,
                           command=lambda: self.set_size(self.pixels.get()))
         box.pack(side="left")
         box.bind("<Return>", lambda _: (self.set_size(self.pixels.get()), self.canvas.focus_set()))
@@ -119,7 +127,7 @@ class DepthEditor:
             canvas.bind(key, lambda _: self.undo())
         for key in ("<Control-y>", "<Control-Y>"):
             canvas.bind(key, lambda _: self.redo())
-        for key, tool in (("1", "naeher"), ("2", "weiter"), ("3", "pipette"), ("4", "farbe"), ("5", "original")):
+        for key, tool in (("1", "naeher"), ("2", "weiter"), ("3", "pipette"), ("4", "farbe"), ("5", "original"), ("r", "reparieren")):
             canvas.bind(key, lambda _, tool=tool: self.tool.set(tool))
         self._show_target()
         self.set_size(40)
@@ -184,7 +192,7 @@ class DepthEditor:
     def _draw_ring(self) -> None:
         if self.mouse is None:
             return
-        radius = self.size.get() / 2 * self.scale if self.tool.get() != "pipette" else 4
+        radius = self.size.get() / 2 * self.scale if self.tool.get() not in ("pipette", "reparieren") else 4
         radius = max(radius, 2)
         x, y = self.mouse
         self.canvas.coords(self.ring, x - radius, y - radius, x + radius, y + radius)
@@ -192,13 +200,13 @@ class DepthEditor:
     def set_size(self, value) -> None:
         """Stiftgroesse in Bildpixeln, ab genau 1."""
         try:
-            size = int(np.clip(round(float(str(value).replace(",", "."))), 1, 400))
+            size = int(np.clip(round(float(str(value).replace(",", "."))), 1, MAX_PEN))
         except (ValueError, OverflowError):
             size = round(self.size.get())
         self.size.set(size)
         self.pixels.set(str(size))
-        position = np.log(size) / np.log(400)
-        if round(400 ** float(self.slider.get())) != size:
+        position = np.log(size) / np.log(MAX_PEN)
+        if round(MAX_PEN ** float(self.slider.get())) != size:
             self.slider.set(position)
         if self.scale is not None:
             self._draw_ring()
@@ -210,7 +218,9 @@ class DepthEditor:
         self._draw_ring()
         x, y = self.to_image(event.x, event.y)
         if 0 <= y < self.paint.near.shape[0]:
-            self.status["text"] = f"Hier: {self._text(self.paint.pick(x, y))}      {HELP}"
+            if not self.working:
+                tip = LASSO_HELP if self.tool.get() == "reparieren" else ""
+                self.status["text"] = f"Hier: {self._text(self.paint.pick(x, y))}      {tip}{HELP}"
 
     @staticmethod
     def _text(near: float) -> str:
@@ -219,9 +229,16 @@ class DepthEditor:
 
     def press(self, event) -> None:
         self.stop_preview()
+        if self.working:
+            return
         x, y = self.to_image(event.x, event.y)
         if self.tool.get() == "pipette" or event.state & 0x20000:  # Alt-Taste unter Windows
             self.pick(x, y)
+            return
+        self._forget_variants()
+        if self.tool.get() == "reparieren":
+            self.lasso = [(x, y)]
+            self._draw_lasso()
             return
         self.paint.begin(x, y)
         self.last = (x, y)
@@ -245,6 +262,10 @@ class DepthEditor:
                        round(self.tolerance.get()) if self.only_color.get() else 0)
 
     def drag(self, event) -> None:
+        if self.lasso:
+            self.lasso.append(self.to_image(event.x, event.y))
+            self._draw_lasso()
+            return
         if self.last is None:
             return
         self.mouse = (event.x, event.y)
@@ -257,6 +278,10 @@ class DepthEditor:
         self.draw()
 
     def release(self, _event) -> None:
+        if self.lasso:
+            outline, self.lasso = self.lasso, None
+            self._start_repair(outline)
+            return
         if self.last is not None:
             self.paint.end()
             self.last = None
@@ -286,12 +311,85 @@ class DepthEditor:
         self.center = [self.center[0] % w, float(np.clip(self.center[1], 0, h))]
 
     def undo(self) -> None:
-        if self.last is None and self.paint.undo():
+        if self.last is None and not self.working and self.paint.undo():
+            self._forget_variants()
             self.draw()
 
     def redo(self) -> None:
-        if self.last is None and self.paint.redo():
+        if self.last is None and not self.working and self.paint.redo():
+            self._forget_variants()
             self.draw()
+
+    # --- Reparieren: einkreisen, neu berechnen, Variante waehlen ------------------------
+
+    def _draw_lasso(self) -> None:
+        width, height = self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2
+        points = [((x - self.center[0]) * self.scale + width, (y - self.center[1]) * self.scale + height) for x, y in self.lasso]
+        self.canvas.coords(self.loop, *[value for point in points + points[:1] for value in point])
+        self.canvas.itemconfigure(self.loop, state="normal")
+
+    def _start_repair(self, outline) -> None:
+        """Rechnet in einem eigenen Thread, damit das Fenster bedienbar bleibt."""
+        self.working, result = True, []
+        self.status["text"] = "Wird repariert ..." if self.model else "Wird repariert (beim ersten Mal wird die KI geladen) ..."
+        self.canvas.configure(cursor="watch")
+
+        def work():
+            try:
+                from vr3d.repair import repair
+
+                if self.model is None:
+                    try:
+                        from vr3d.da3 import FineDepth
+
+                        self.model = FineDepth()
+                    except Exception as error:  # z. B. kein Internet beim ersten Mal
+                        print(f"Hinweis: Reparieren ohne KI ({error})", flush=True)
+                result.append(repair(self.paint.image, self.paint.near, outline, self.model))
+            except Exception as error:
+                result.append(error)
+
+        def wait():
+            if self.finished:
+                return
+            if result:
+                self._end_repair(result[0])
+            else:
+                self.window.after(40, wait)
+        threading.Thread(target=work, daemon=True).start()
+        wait()
+
+    def _end_repair(self, found) -> None:
+        self.working = False
+        self.canvas.configure(cursor="crosshair")
+        self.canvas.itemconfigure(self.loop, state="hidden")
+        if found is None:
+            self.status["text"] = "Der Kreis war zu klein. Bitte mit gedrückter Maustaste um den Fehler herumfahren."
+        elif isinstance(found, Exception):
+            self.status["text"] = f"Reparieren ging nicht: {found}"
+        else:
+            self.offer, self.choice = found, 0
+            self.variant["state"] = "normal"
+            self._apply_variant()
+
+    def _apply_variant(self) -> None:
+        rows, cols, mask, results = self.offer
+        name, value = results[self.choice]
+        self.paint.replace(rows, cols, mask, value)
+        self.variant["text"] = f"Andere Variante ({self.choice + 1}/{len(results)})"
+        self.status["text"] = f"Repariert: {name}. Passt es nicht, \"Andere Variante\" klicken oder Strg+Z."
+        self.draw()
+
+    def next_variant(self) -> None:
+        if self.offer and not self.working:
+            self.stop_preview()
+            self.paint.undo()
+            self.choice = (self.choice + 1) % len(self.offer[3])
+            self._apply_variant()
+
+    def _forget_variants(self) -> None:
+        self.offer = None
+        self.variant.configure(text="Andere Variante", state="disabled")
 
     # --- 3D-Vorschau: linkes und rechtes Auge im Wechsel -------------------------------
 
@@ -324,10 +422,14 @@ class DepthEditor:
     # --- Ende ----------------------------------------------------------------------
 
     def finish(self) -> None:
+        if self.working:
+            return
         self._close(self.paint.near)
 
     def another(self) -> None:
         """Video: diese Korrektur behalten und bei einer anderen Sekunde weitermachen."""
+        if self.working:
+            return
         seconds = simpledialog.askfloat("Weitere Stelle", f"Bei welcher Sekunde? (0 bis {self.duration:.0f})",
                                         parent=self.window, minvalue=0, maxvalue=max(0.0, self.duration - 0.1))
         if seconds is not None:
@@ -342,7 +444,7 @@ class DepthEditor:
         if self.finished:
             return
         self.stop_preview()
-        self.finished = True
+        self.finished, self.model, self.offer = True, None, None
         self.window.destroy()
         self.done(result, following)
 
