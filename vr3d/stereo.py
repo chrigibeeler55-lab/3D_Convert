@@ -12,6 +12,7 @@ import numpy as np
 from numba import njit, prange
 
 from .depth import Depth, wrap_pad
+from .inpaint import behind_edges
 from .layers import Backdrop, cut_out, draw_layer, pure_colors
 
 
@@ -102,6 +103,7 @@ class StereoRenderer:
         self.unit = factor * shift_px(width, ipd_mm, eye_height)
         self.room_unit = factor * shift_px(width, ipd_mm, ROOM_EYE_HEIGHT)
         self.room = False
+        self.inpaint = None  # fuer Einzelbilder: ergaenzt Verdecktes glaubwuerdig
         self.state = self.trust_off = self.alpha = None
         self.backdrop = Backdrop()
         self.fade = pole_fade(height, fade_start, fade_end)
@@ -201,16 +203,23 @@ class StereoRenderer:
         out = np.empty((self.height * 2, self.width, 3), frame.dtype)
         limit = float(np.iinfo(frame.dtype).max)
         eyes = ((out[:self.height], False), (out[self.height:], True))
-        if depth.front is None or (depth.front.cover is None and not depth.front.patches):
-            for eye, mirrored in eyes:
-                _render_eye(frame, shift, eye, mirrored, limit)
-            return out
-        alpha, front_shift, gap = cut_out(depth.front, frame, self._parallax, lambda new: self._steady(new, depth))
-        front_shift *= self.room_fade if self.room else self.fade
-        background, objects = self.backdrop(frame, gap, depth.motion), pure_colors(frame, alpha)
+        front = depth.front
+        layered = front is not None and (front.cover is not None or front.patches)
+        inpaint = self.inpaint if depth.room else None
+        background = frame
+        if layered:
+            alpha, front_shift, gap = cut_out(front, frame, self._parallax, lambda new: self._steady(new, depth))
+            front_shift *= self.room_fade if self.room else self.fade
+            objects = pure_colors(frame, alpha)
+            background = inpaint.fill(frame, gap > 0.5) if inpaint else self.backdrop(frame, gap, depth.motion)
+        ahead = np.empty(shift.shape, np.float32)  # Fensterrahmen usw. verdecken auch Freigestelltes
         for eye, mirrored in eyes:
-            _render_eye(background, shift, eye, mirrored, limit)
-            draw_layer(objects, alpha, front_shift, eye, mirrored, limit, _LANCZOS)
+            _render_eye(background, shift, eye, mirrored, limit, ahead, not inpaint)
+            if inpaint:
+                eye[:] = inpaint.fill(eye, *behind_edges(ahead))
+            if layered:
+                draw_layer(objects, alpha, front_shift, eye, mirrored, limit, _LANCZOS,
+                           np.where(ahead < 0, -1 - ahead, ahead).astype(np.float32))
         return out
 
 
@@ -286,8 +295,14 @@ def _snap_edges(img, shift, near, far, old, trust, threshold, window, brightness
     return out
 
 
+def _render_eye(img, shift, out, mirrored, limit, depth=None, stretch=True):
+    """Berechnet ein Auge; depth nimmt auf Wunsch die sichtbare Naehe jedes Pixels auf."""
+    _render_rows(img, shift, out, mirrored, limit, np.zeros((0, 0), np.float32) if depth is None else depth,
+                 stretch)
+
+
 @njit(parallel=True, nogil=True, cache=True)
-def _render_eye(img, shift, out, mirrored, limit):
+def _render_rows(img, shift, out, mirrored, limit, depth, stretching):
     """Verschiebt nahe Pixel (linkes Auge: nach rechts, rechtes: nach links).
 
     Jede Zeile ist ein geschlossener Ring, die 360-Grad-Naht ist also kein
@@ -309,6 +324,8 @@ def _render_eye(img, shift, out, mirrored, limit):
             for x in range(width):
                 for c in range(3):
                     out[y, x, c] = img[y, x, c]
+                if depth.size:
+                    depth[y, x] = 0.0
             continue
 
         best = np.full(width, -1.0, np.float32)  # Naehe des sichtbaren Pixels
@@ -345,6 +362,7 @@ def _render_eye(img, shift, out, mirrored, limit):
         while start < width and best[start] < 0:
             start += 1
         stretch = np.empty(128, np.float64)
+        filled = np.zeros(width, np.uint8)
         k = 1
         while k < width:
             if best[(start + k) % width] >= 0:
@@ -356,7 +374,8 @@ def _render_eye(img, shift, out, mirrored, limit):
                 hole += 1
             # Den Hintergrund neben der Luecke leicht dehnen, bis er sie bedeckt. Das bleibt
             # (anders als kopierte Textur) auch bei bewegten Objekten ruhig.
-            wanted = min(2 * hole + 4, 128)
+            wide = not stretching and hole >= 5  # breite Luecken ergaenzt danach das Bild-Modell
+            wanted = 1 if wide else min(2 * hole + 4, 128)
             usable = 1
             while usable < wanted:
                 j = (edge - usable) % width
@@ -377,6 +396,7 @@ def _render_eye(img, shift, out, mirrored, limit):
                     source[i] = stretch[a] if q - a < 0.5 else stretch[b]
                 if n >= usable:
                     best[i] = best[edge]
+                    filled[i] = 1 if stretching or wide else 0
             k += hole
 
         # 3. Farben abtasten (ganzzahlige Positionen bleiben exakt)
@@ -389,6 +409,8 @@ def _render_eye(img, shift, out, mirrored, limit):
                 x = (base + k - TAPS // 2 + 1) % width
                 columns[k] = width - 1 - x if mirrored else x
             target = width - 1 - i if mirrored else i
+            if depth.size:
+                depth[y, target] = -1.0 - best[i] if filled[i] else best[i]  # negativ = aufgedeckt
             for c in range(3):
                 v = 0.5
                 for k in range(TAPS):

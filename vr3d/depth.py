@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from . import room
+from . import room, scene
 from .details import add_thin_objects
 from .layers import Front
 
@@ -171,8 +171,9 @@ class DepthEstimator:
     """Frame rein, stabile und nahtlose (kleine) Tiefenkarte raus."""
 
     def __init__(self, model, view_width: int, smoothing: float, people=None, details: bool = False,
-                 rooms: bool = True):
+                 rooms: bool = True, segment=None):
         self.model, self.people, self.details = model, people, details
+        self.segment = segment  # erkennt Fenster, Pflanzen und Moebel (nur fuer Bilder)
         self.rooms, self.views = rooms, PanoramaViews(view_width)
         self.pad = self.views.width // 20
         self.smoothing = float(np.clip(smoothing, 0.0, 0.95))
@@ -182,7 +183,7 @@ class DepthEstimator:
     def reset(self) -> None:
         self.range = self.prev_depth = self.prev_gray = None
         self.room = None if self.rooms else False  # None = noch nicht entschieden
-        self.fit = self.ceiling = None
+        self.fit = self.ceiling = self.seen = None
         if self.people:
             self.people.reset()
 
@@ -202,7 +203,21 @@ class DepthEstimator:
         if depth is None:
             depth = self._normalize(self.views.merge(depths))
         if self.details:
-            depth, lamps = add_thin_objects(self.model, frame, depth, bool(self.room))
+            # In Raeumen steckt ein Versatz in der Tiefe; ohne ihn heben sich Stangen deutlich ab
+            extra = 0.75 * float(np.mean(self.fit[self.views.COUNT:])) if self.room else 0.0
+            before = np.maximum(depth - extra, 0.01) if extra else depth
+            after, lamps = add_thin_objects(self.model, frame, before, self.seen["leaves"] if self.seen else None)
+            changed = after != before
+            if self.room and self.ceiling:  # Schienen und Spots an der Decke nicht anheben
+                lat = room.latitudes(depth.shape[0])
+                changed &= ~((lat > 0.3) & (np.abs(depth / (np.tan(np.clip(lat, 0.1, 1.5)) * self.ceiling) - 1) < 0.06))
+            depth = np.where(changed, after + extra, depth).astype(np.float32)
+            for lamp in lamps:
+                lamp.near = lamp.near + np.float32(extra)
+            if self.room and self.seen:
+                color = (frame >> 8).astype(np.uint8) if frame.dtype == np.uint16 else frame
+                depth, plants = scene.refine(self.model, self.seen, color, depth, self.ceiling)
+                lamps = plants + lamps
         motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:
             depth, motion, trust = self._smooth(depth, gray)
@@ -212,18 +227,33 @@ class DepthEstimator:
             depth, value, cover, zone, fade = self.people(frame, depth, motion, trust)
         return Depth(depth, motion, trust, zone, Front(cover, value, fade, lamps), bool(self.room))
 
+    def _understand(self, frame) -> bool:
+        """Fenster, Pflanzen und Moebel erkennen. Geht das nicht (kein Internet), dann eben ohne."""
+        if self.segment and self.seen is None:
+            color = (frame >> 8).astype(np.uint8) if frame.dtype == np.uint16 else frame
+            try:
+                self.seen = scene.understand(self.segment, color)
+            except Exception as error:
+                print(f"Hinweis: Raum-Erkennung nicht verfuegbar ({error})", flush=True)
+                self.segment = None
+        return self.seen is not None
+
     def _room(self, frame, small, depths):
         """Geeichte Tiefe fuer Innenraeume, None im Freien. Entschieden wird je Szene nur einmal."""
         if self.room is False:
             return None
         views, n = self.views, self.views.COUNT
         layers = views.layers(depths)
-        fit = room.calibrate(views, layers, *views._match(layers))
+        match = views._match(layers)
+        fit = room.calibrate(views, layers, *match)
+        if fit is None and self._understand(frame):  # wenig freier Boden: erkannten Boden und Decke nutzen
+            fit = room.calibrate_seen(views, layers, *match, self.seen["floor"], self.seen["ceiling"])
         if self.room is None:
             # Im Freien ist das Fernste der Himmel, es gibt also keinen Versatz
             self.room = fit is not None and float(np.mean(fit[n:])) > 0.06
             if not self.room:
                 return None
+        self._understand(frame)
         if fit is not None:
             self.fit = fit if self.fit is None else 0.8 * self.fit + 0.2 * fit
         gain, offset = self.fit[:n], self.fit[n:]
@@ -239,7 +269,7 @@ class DepthEstimator:
             return room.extend_down(near)
         if frame.dtype == np.uint16:
             frame = (frame >> 8).astype(np.uint8)
-        near = room.flatten(room.look_through_glass(self.model, frame, near), self.ceiling)
+        near = room.flatten(room.look_through_glass(self.model, frame, near, self.seen), self.ceiling)
         return room.look_down(self.model, frame, near)
 
     def _is_cut(self, gray: np.ndarray) -> bool:

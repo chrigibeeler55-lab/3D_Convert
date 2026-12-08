@@ -156,6 +156,20 @@ def make_estimator(model, detail: int, smoothing: float, thin_objects: bool):
     return DepthEstimator(model, detail, smoothing, people, thin_objects, ROOM_GEOMETRY)
 
 
+def load_segmenter(model):
+    """Erkennung von Fenstern, Moebeln und Pflanzen; geladen wird sie erst beim ersten Innenraum."""
+    loaded = []
+
+    def segment(view):
+        if not loaded:
+            from vr3d.scene import Segmenter
+
+            print("Lade Raum-Erkennung (beim ersten Mal 1.4 GB Download) ...", flush=True)
+            loaded.append(Segmenter(model.device))
+        return loaded[0](view)
+    return segment
+
+
 def make_renderer(width: int, height: int):
     from vr3d.stereo import StereoRenderer
 
@@ -172,8 +186,22 @@ def convert_image(source: Path, model, codec: str) -> Path:
     image = read_image(source)
     height, width = image.shape[:2]
     check_shape(width, height)
-    stereo = make_renderer(width, height).render(image, make_estimator(
-        model, IMAGE_DEPTH_DETAIL, 0, THIN_OBJECTS_IMAGE)(image))
+    renderer = make_renderer(width, height)
+    estimator = make_estimator(model, IMAGE_DEPTH_DETAIL, 0, THIN_OBJECTS_IMAGE)
+    if ROOM_GEOMETRY:
+        estimator.segment = load_segmenter(model)
+    depth = estimator(image)
+    estimator.segment = None  # Grafikspeicher freigeben
+    if getattr(model, "device", "") == "cuda":
+        model.torch.cuda.empty_cache()
+    if depth.room:
+        from vr3d.inpaint import Inpainter
+
+        try:
+            renderer.inpaint = Inpainter(model.device)
+        except Exception as error:  # z. B. kein Internet beim ersten Mal
+            print(f"Hinweis: Bild-Ergaenzung nicht verfuegbar ({error})", flush=True)
+    stereo = renderer.render(image, depth)
     if codec == "pico" and width > PICO_MAX_IMAGE_WIDTH:
         height, width = round(height * PICO_MAX_IMAGE_WIDTH / width), PICO_MAX_IMAGE_WIDTH
         stereo = cv2.resize(stereo, (width, height * 2), interpolation=cv2.INTER_AREA)

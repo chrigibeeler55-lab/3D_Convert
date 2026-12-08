@@ -74,7 +74,7 @@ def cut_out(front: Front, frame: np.ndarray, parallax, steady=None):
             here = patch.near == value
             shift[grid] = np.where(here & (patch.alpha >= alpha[grid]), rows, shift[grid])
         alpha[grid] = np.maximum(alpha[grid], patch.alpha)
-        gap[grid] = np.maximum(gap[grid], cv2.dilate((patch.alpha > 0.02).astype(np.float32), np.ones((3, 3), np.uint8)))
+        gap[grid] = np.maximum(gap[grid], cv2.dilate((patch.alpha > 0.02).astype(np.float32), np.ones((5, 5), np.uint8)))
     return alpha, shift, gap
 
 
@@ -276,7 +276,7 @@ def pure_colors(frame: np.ndarray, alpha: np.ndarray) -> np.ndarray:
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def draw_layer(img, alpha, shift, out, mirrored, limit, table):
+def draw_layer(img, alpha, shift, out, mirrored, limit, table, ahead):
     """Verschiebt nur den Vordergrund und legt ihn mit seiner Deckkraft ueber out."""
     height, width = alpha.shape
     taps, phases = table.shape[1], table.shape[0] - 1
@@ -324,6 +324,8 @@ def draw_layer(img, alpha, shift, out, mirrored, limit, table):
             if a <= 0.004:
                 continue
             target = width - 1 - i if mirrored else i
+            if ahead[y, target] > 1.15 * best[i] + 2.0:  # etwas steht davor
+                continue
             sharp = alpha[y, x1] > 0.98 and alpha[y, x2] > 0.98
             phase = int(f * phases + 0.5)
             w1 = alpha[y, x1] * (1 - f)

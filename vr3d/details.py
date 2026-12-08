@@ -57,7 +57,7 @@ def _fit(x: np.ndarray, y: np.ndarray):
     return (a, b) if a > 0 and np.median(error) < 0.2 * spread + 0.003 else None
 
 
-def add_thin_objects(model, frame: np.ndarray, near: np.ndarray, room: bool = False):
+def add_thin_objects(model, frame: np.ndarray, near: np.ndarray, leaves: np.ndarray | None = None):
     """Ergaenzt die Tiefenkarte near (Augenhoehe / Entfernung) um duenne Gegenstaende.
 
     Liefert die Tiefe und die freigestellten Teile haengender Lampen.
@@ -89,7 +89,7 @@ def add_thin_objects(model, frame: np.ndarray, near: np.ndarray, room: bool = Fa
             thin = ((extra > 0.3 * behind + 0.008) & (target > 1.25 * behind)).astype(np.float32)
             _collect(yaw, pitch, target, thin, total, value, found)
     value = value / np.maximum(found, 1e-6)
-    mask = _plausible(found / total > 0.4, near, value, room)
+    mask = _plausible(found / total > 0.4, near, value, leaves)
     result = np.where(mask, np.maximum(near, value), near).astype(np.float32)
     ceiling = _ceiling(near)
     result, rods = _straighten(result, near, mask, cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA))
@@ -109,7 +109,7 @@ def _ceiling(near: np.ndarray) -> np.ndarray:
     return ceiling
 
 
-def _plausible(mask: np.ndarray, near: np.ndarray, value: np.ndarray, room: bool = False) -> np.ndarray:
+def _plausible(mask: np.ndarray, near: np.ndarray, value: np.ndarray, leaves=None) -> np.ndarray:
     """Verwirft Bruchstuecke und alles, was flach an der Decke montiert ist (Schienen, Leisten).
 
     Dort stimmt die Tiefe schon, ein stellenweises Anheben wuerde nur Knicke erzeugen.
@@ -126,11 +126,9 @@ def _plausible(mask: np.ndarray, near: np.ndarray, value: np.ndarray, room: bool
     known = (near - behind) > 0.35 * (value - behind)
     known = np.bincount(labels.ravel(), known.ravel(), len(stats)) / stats[:, cv2.CC_STAT_AREA]
     keep = (known < 0.3) & (size > 1.5 * degree) & ((on_ceiling < 0.5) | upright)
-    if room:  # In Zimmern stehen Pflanzen: Blaetter sind duenn, aber keine geraden Stangen
-        lines, length = mask.astype(np.uint8), round(3 * degree)
-        straight = cv2.max(cv2.morphologyEx(lines, cv2.MORPH_OPEN, np.ones((length, 1), np.uint8)),
-                           cv2.morphologyEx(lines, cv2.MORPH_OPEN, np.ones((1, length), np.uint8)))
-        keep &= np.bincount(labels.ravel(), straight.ravel(), len(stats)) / stats[:, cv2.CC_STAT_AREA] > 0.5
+    if leaves is not None:  # Blaetter sind duenn, aber keine Stangen
+        green = cv2.resize(leaves, (w, h)) > 0.15
+        keep &= np.bincount(labels.ravel(), green.ravel(), len(stats)) / stats[:, cv2.CC_STAT_AREA] < 0.25
     keep[0] = False
     return keep[labels]
 

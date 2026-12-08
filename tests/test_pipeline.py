@@ -6,6 +6,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -17,6 +18,7 @@ from vr3d import details
 convert_3d.THIN_OBJECTS_IMAGE = False
 convert_3d.REFINE_PEOPLE = False  # Tests ohne Download
 from vr3d.depth import Depth, DepthEstimator, PanoramaViews
+from vr3d.inpaint import behind_edges
 from vr3d.image import read_image, write_image
 from vr3d.layers import Front, cut_out
 from vr3d.people import People
@@ -261,10 +263,10 @@ def test_output_name_and_bad_input(tmp_path):
         convert_3d.check_input(tmp_path / "x.insv")
 
 
-def _box_room(views, gains=(1, 1.2, 0.9, 1.1, 1, 0.8), missing=0.2):
+def _box_room(views, gains=(1, 1.2, 0.9, 1.1, 1, 0.8), missing=0.2, wall=0.6):
     """KI-Ausgabe fuer ein Zimmer: Waende bei Naehe 0.6, Decke 1.3-mal so nah wie der Boden."""
     lat = views.latitude
-    near = np.maximum(0.6, np.where(lat < 0, np.tan(-lat), 1.3 * np.tan(lat)))
+    near = np.maximum(wall, np.where(lat < 0, np.tan(-lat), 1.3 * np.tan(lat)))
     return [((near / np.cos(views.side) - missing) * g * 5).astype(np.float32) for g in gains]
 
 
@@ -285,3 +287,44 @@ def test_room_is_calibrated_by_its_floor():
     for degrees in (40, 60, 75):
         row = int((90 + degrees) / 180 * views.height)
         assert np.allclose(flat[row], math.tan(-room.latitudes(views.height)[row, 0]), rtol=0.05)
+
+
+def test_segmented_floor_calibrates_room():
+    from vr3d import room
+
+    views = PanoramaViews(350)
+    layers = views.layers(_box_room(views, wall=0.3))
+    lat = room.latitudes(views.height)
+    floor = np.repeat((np.tan(-lat) > 0.31).astype(np.float32), views.width, axis=1)
+    ceiling = np.repeat((1.3 * np.tan(lat) > 0.31).astype(np.float32), views.width, axis=1)
+    fit = room.calibrate_seen(views, layers, *views._match(layers), floor, ceiling)
+    n = views.COUNT
+    near = sum((a * g + o * c) * w for a, g, o, c, w
+               in zip(layers, fit[:n], fit[n:], views.cosines, views.weights))
+    assert np.all(np.abs(near[views.height // 2 - 5] - 0.3) < 0.05)
+
+
+def test_leaves_are_cut_out_individually():
+    from vr3d.scene import cut_leaves
+
+    color = np.full((200, 200, 3), 215, np.uint8)
+    leaves = np.zeros((200, 200), np.uint8)
+    for x, y in ((70, 60), (100, 55), (130, 65), (85, 95), (115, 100), (100, 135)):
+        cv2.ellipse(leaves, (x, y), (12, 5), 40, 0, 360, 1, -1)
+    color[leaves > 0] = (40, 90, 50)
+    chance = cv2.GaussianBlur(cv2.dilate(leaves.astype(np.float32), np.ones((15, 15))), (0, 0), 4)
+    alpha = cut_leaves(color, chance, 22)
+    assert alpha[leaves > 0].mean() > 0.85
+    assert alpha[cv2.dilate(leaves, np.ones((5, 5), np.uint8)) == 0].mean() < 0.02
+
+
+def test_inpainting_covers_whole_gap_without_displacing():
+    img = np.tile(np.arange(400, dtype=np.uint8)[None, :, None] % 200, (4, 1, 3))
+    shift = np.zeros((4, 400), np.float32)
+    shift[:, 150:200] = 12
+    depth, out = np.empty((4, 400), np.float32), np.empty_like(img)
+    _render_eye(img, shift, out, False, 255.0, depth, False)
+    hole, hide = behind_edges(depth)
+    assert 12 <= hole[1].sum() <= 13 and hole[1, 151:161].all()
+    assert np.array_equal(out[1, 100:150], img[1, 100:150])
+    assert hide[1, 163:165].all()

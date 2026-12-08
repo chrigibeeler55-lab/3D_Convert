@@ -82,6 +82,61 @@ def calibrate(views, layers, gain, offset):
     return x
 
 
+def calibrate_seen(views, layers, gain, offset, floor, ceiling):
+    """Wie calibrate, aber mit erkanntem Boden und erkannter Decke (Karten 0..1 in Panoramagroesse)."""
+    n, h = views.COUNT, views.height
+    lat = latitudes(h)
+    rows = np.flatnonzero(np.abs(np.degrees(lat[:, 0])) < 34)[::6]
+    size = (views.width, h)
+    floor, ceiling = (cv2.erode(cv2.resize(m, size), np.ones((15, 15), np.uint8)) > 0.6 for m in (floor, ceiling))
+    merged = sum((l * g + o * c) * w for l, g, o, c, w in zip(layers, gain, offset, views.cosines, views.weights))
+    tan = np.abs(np.tan(lat))
+    low = floor & (lat < -math.radians(7)) & (lat > -math.radians(34))
+    high = ceiling & (lat > math.radians(9)) & (lat < math.radians(34))
+    if low[rows].mean() < 0.02 or high[rows].mean() < 0.02:
+        return None
+    start = np.r_[gain, offset] * float(np.median((np.broadcast_to(tan, merged.shape) / np.maximum(merged, 1e-6))[low]))
+    blocks, targets, kinds = [], [], []
+    for k in range(n):
+        j = (k + 1) % n
+        both = np.flatnonzero((views.weights[k] > 0.1) & (views.weights[j] > 0.1))[::8]
+        a, b = layers[k][rows][:, both], layers[j][rows][:, both]
+        block = np.zeros((a.size, 2 * n + 1))
+        block[:, k], block[:, j] = a.ravel(), -b.ravel()
+        block[:, n + k] = np.broadcast_to(views.cosines[k][both], a.shape).ravel()
+        block[:, n + j] = -np.broadcast_to(views.cosines[j][both], a.shape).ravel()
+        blocks.append(block)
+        targets.append(np.zeros(a.size))
+        kinds.append(np.zeros(a.size))
+        cols = np.flatnonzero(views.weights[k] > 0.2)[::8]
+        for kind, mask in ((1, low), (2, high)):
+            y, x = np.nonzero(mask[rows][:, cols])
+            block = np.zeros((len(y), 2 * n + 1))
+            block[:, k], block[:, n + k] = layers[k][rows[y], cols[x]], views.cosines[k][cols[x]]
+            t = tan[rows[y], 0]
+            if kind == 2:
+                block[:, 2 * n] = -t
+            blocks.append(block)
+            targets.append(t if kind == 1 else np.zeros(len(t)))
+            kinds.append(np.full(len(t), kind))
+    system, target, kinds = np.vstack(blocks), np.concatenate(targets), np.concatenate(kinds)
+    share = np.array([math.sqrt(len(kinds) / max(1, np.sum(kinds == kind))) for kind in range(3)])[kinds.astype(int)]
+    strength = 0.05 * math.sqrt(len(system))
+    prior = np.diag([strength / start[:n].mean()] * n + [strength] * n + [0.0])
+    x = np.r_[start, 1.3]
+    for tolerance in (0.4, 0.3, 0.2, 0.15, 0.1, 0.08, 0.06, 0.05, 0.05, 0.05, 0.05):
+        size = np.where(kinds == 0, np.abs(system[:, :n]) @ np.abs(x[:n]) / 2 + 0.1,
+                        np.where(kinds == 1, target, np.abs(system[:, 2 * n]) * x[2 * n]) + 0.05)
+        weight = share / size / np.sqrt(1 + ((system @ x - target) / size / tolerance) ** 2)
+        x = np.linalg.lstsq(np.vstack([system * weight[:, None], prior]),
+                            np.r_[target * weight, prior @ np.r_[start, 1.3]], rcond=None)[0]
+    error = np.abs(system @ x - target) / size
+    good = np.mean(error[kinds == 1] < 0.12)
+    if good < 0.4 or x[:n].min() <= 0.15 * x[:n].mean() or not 0.2 < x[2 * n] < 5:
+        return None
+    return x[:2 * n]
+
+
 def outside(frame: np.ndarray, raw: np.ndarray, shift: np.ndarray) -> np.ndarray:
     """0..1: Blick ins Freie. Dort ist "das Fernste" wirklich fern und keine Zimmerwand.
 
@@ -128,6 +183,11 @@ def find_ceiling(near: np.ndarray) -> float | None:
 def flatten(near: np.ndarray, ceiling: float | None) -> np.ndarray:
     """Was fast auf Boden oder Decke liegt, kommt genau dorthin (keine Wellen)."""
     lat = latitudes(near.shape[0])
+    if ceiling is not None:  # ueber Augenhoehe ist nichts naeher als die Wand darunter oder die Decke
+        h = near.shape[0]
+        wall = np.percentile(near[int(h * 0.3):int(h * 0.62)], 80, axis=0)[None]
+        roof = np.tan(np.clip(lat, 0, 1.5)) * ceiling
+        near = np.where(lat > math.radians(45), np.minimum(near, np.maximum(1.15 * wall, roof)), near).astype(np.float32)
     for side, level in ((lat < -math.radians(8), 1.0), (lat > math.radians(8), ceiling)):
         if level is None:
             continue
@@ -261,7 +321,7 @@ def _straight_panes(frame, mask, inside, near) -> np.ndarray:
     return result.astype(np.float32)
 
 
-def look_through_glass(model, frame: np.ndarray, near: np.ndarray) -> np.ndarray:
+def look_through_glass(model, frame: np.ndarray, near: np.ndarray, seen: dict | None = None) -> np.ndarray:
     """Glastueren: Im ganzen Bild haelt die KI die Scheibe fuer eine Wand.
 
     Herangezoomt sieht sie, was dahinter ist. Als Glas gilt eine "Wand" nur, wenn der
@@ -322,6 +382,13 @@ def look_through_glass(model, frame: np.ndarray, near: np.ndarray) -> np.ndarray
     for k in range(1, count):
         if np.percentile(votes[labels == k], 75) < 3:
             mask[labels == k] = 0
+    if seen:  # Spiegelnde Fernseher, Bilder und Waende sind kein Glas
+        glass = cv2.resize(seen["window"] - 2 * seen["picture"], (w, h))
+        count, labels = cv2.connectedComponents(mask)
+        for k in range(1, count):
+            inside = glass[(labels == k) & (np.abs(latitudes(h)) < math.radians(12))]
+            if not inside.size or inside.mean() < 0.3:
+                mask[labels == k] = 0
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     result = _straight_panes(frame, mask, np.where(mask > 0, value / np.maximum(total, 1e-3), near), near)
     mask = (result != near).astype(np.uint8)
