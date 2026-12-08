@@ -22,16 +22,22 @@ class DepthEditor:
     """Arbeitet in einem vorhandenen Fenster (parent) oder oeffnet ein eigenes.
 
     done(near, next) wird am Ende genau einmal aufgerufen; near None heisst abgebrochen.
+    embed: direkt in parent zeigen statt in einem eigenen Fenster.
     duration: Laenge des Videos. Dann laesst sich eine weitere Stelle (next, in Sekunden) bearbeiten.
     """
 
     def __init__(self, image: np.ndarray, near: np.ndarray, title: str, done, parent=None, start=None,
-                 duration: float = 0.0):
+                 duration: float = 0.0, embed: bool = False):
         self.paint, self.done, self.finished = DepthPaint(image, near, start), done, False
-        self.window = tk.Toplevel(parent) if parent else tk.Tk()
-        self.window.title(f"Tiefe bearbeiten: {title}")
-        self.window.geometry("1280x800")
-        self.window.minsize(900, 560)
+        if embed:
+            self.window = ttk.Frame(parent)
+            self.window.pack(fill="both", expand=True)
+        else:
+            self.window = tk.Toplevel(parent) if parent else tk.Tk()
+            self.window.title(f"Tiefe bearbeiten: {title}")
+            self.window.geometry("1280x800")
+            self.window.minsize(900, 560)
+            self.window.protocol("WM_DELETE_WINDOW", self.cancel)
         self.scale, self.center = None, [near.shape[1] / 2, near.shape[0] / 2]  # Bildschirm- je Bildpixel
         self.last = self.grab = self.mouse = self.picture = self.pending = None
         self.wiggle = self.limits = None
@@ -57,7 +63,9 @@ class DepthEditor:
             ttk.Radiobutton(bar, text=text, value=value, variable=self.tool, style="Toolbutton").pack(side="left", padx=2)
         self.swatch = tk.Label(bar, text="", width=9, relief="solid", bd=1)
         self.swatch.pack(side="left", padx=8)
-        ttk.Button(bar, text="3D rechnen", command=self.finish).pack(side="right", padx=2)
+        tk.Button(bar, text="Berechnen", command=self.finish, bg="#1f7a3d", fg="white", activebackground="#2a9a4f",
+                  activeforeground="white", relief="flat", padx=18, pady=5, font=("", 11, "bold"),
+                  cursor="hand2").pack(side="right", padx=(8, 2))
         if self.duration:
             ttk.Button(bar, text="Weitere Stelle ...", command=self.another).pack(side="right", padx=2)
         ttk.Button(bar, text="Abbrechen", command=self.cancel).pack(side="right", padx=2)
@@ -95,7 +103,7 @@ class DepthEditor:
                         command=self.draw).pack(side="left", padx=8)
 
     def _bindings(self) -> None:
-        canvas, window = self.canvas, self.window
+        canvas = self.canvas
         canvas.bind("<Configure>", lambda _: self.fit() if self.scale is None else self.draw())
         canvas.bind("<Button-1>", self.press)
         canvas.bind("<B1-Motion>", self.drag)
@@ -108,12 +116,11 @@ class DepthEditor:
         canvas.bind("<Button-4>", lambda e: self.wheel(e, 1))   # Linux
         canvas.bind("<Button-5>", lambda e: self.wheel(e, -1))
         for key in ("<Control-z>", "<Control-Z>"):
-            window.bind(key, lambda _: self.undo())
+            canvas.bind(key, lambda _: self.undo())
         for key in ("<Control-y>", "<Control-Y>"):
-            window.bind(key, lambda _: self.redo())
+            canvas.bind(key, lambda _: self.redo())
         for key, tool in (("1", "naeher"), ("2", "weiter"), ("3", "pipette"), ("4", "farbe"), ("5", "original")):
             canvas.bind(key, lambda _, tool=tool: self.tool.set(tool))
-        window.protocol("WM_DELETE_WINDOW", self.cancel)
         self._show_target()
         self.set_size(40)
         for key, step in (("+", 1), ("-", -1)):
@@ -158,6 +165,8 @@ class DepthEditor:
 
     def _draw(self, frame=None) -> None:
         self.pending = None
+        if self.finished:
+            return
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         if width < 8 or height < 8:
             return

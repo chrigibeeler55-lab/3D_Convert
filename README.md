@@ -32,7 +32,7 @@ Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 | Datei | Aufgabe |
 |---|---|
 | `convert_3d.py` | **Einstellungen (ganz oben)**, Ablauf, Fortschritt |
-| `gui.py` | Drag-and-Drop-Fenster |
+| `app.pyw`, `gui.py`, `editor.py` | Programmfenster: Drop, Tiefe bearbeiten, Berechnen |
 | `vr3d/depth.py` | 6 Ansichten, KI-Tiefe, Zusammensetzen, Glättung |
 | `vr3d/details.py` | dünne Gegenstände und Hängelampen samt Seilen nachrechnen |
 | `vr3d/people.py` | Personen finden, verfolgen und einzeln nachrechnen |
@@ -65,9 +65,17 @@ Beim ersten Video werden zusätzlich das KI-Modell (rund 100 MB) und die Persone
 
 Insta360-Dateien (`.insv`) zuerst in Insta360 Studio als **360°-Video, 7680×3840, MP4** exportieren.
 
+**Programm „3D Convert“:** Symbol auf dem Desktop öffnen (legt die Installation an) oder `3D_Convert_Starten.bat`.
+
+1. Bild oder Video in das Feld **DROP** ziehen.
+2. Die Tiefenkarte wird berechnet und erscheint im gleichen Fenster zum Bearbeiten.
+3. **Berechnen** klicken. Am Schluss zeigt das Fenster die fertige Datei.
+
+Meldungen und Fehler stehen in `3D_Convert.log`. Weitere Wege:
+
 - **Windows, Pico G3:** ein oder mehrere Videos auf `3D_Convert_Pico_G3.bat` ziehen.
 - **Windows, volle Auflösung:** Videos auf `3D_Convert_Windows.bat` ziehen.
-- **Fenster (Windows, macOS, Linux):** Starter doppelklicken und Videos ins Fenster ziehen.
+- **macOS, Linux:** Starter doppelklicken, es öffnet sich das gleiche Fenster.
   Auf dem Mac ist das der einzige Weg, weil der Finder keine Dateien an `.command` übergibt.
 
 Das Ergebnis `NAME_3D_TB_8K.mp4` liegt neben dem Original. Vorhandene Dateien werden nicht
@@ -159,7 +167,7 @@ Manches verrät ein Foto nicht, z. B. ob eine Pflanze in der Vase steht oder wei
 
 ## Tiefe selbst bearbeiten (Editor)
 
-Im Fenster "Tiefe vorher bearbeiten" anhaken oder Dateien auf `3D_Convert_mit_Editor.bat` ziehen.
+Im Programmfenster öffnet sich der Editor von selbst (ausser bei „Ohne Bearbeiten direkt berechnen“).
 Rot ist nah, blau ist weit. Mit **+ Näher** und **− Weiter** malen, mit der **Pipette** eine Tiefe aufnehmen und
 damit weitermalen. **Nur gleiche Farbe** malt z. B. nur auf dem Blatt und nicht auf der Wand dahinter.
 Die Korrektur wird neben der Datei gespeichert (`..._tiefe.npz`) und beim nächsten Mal wieder verwendet.

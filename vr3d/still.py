@@ -66,7 +66,7 @@ def _latitudes(height: int) -> np.ndarray:
 
 
 def render_pair(image: np.ndarray, near: np.ndarray, inpaint=None, ipd_mm: float = 64.0, factor: float = 1.0,
-                tear: float = 8.0, painted: np.ndarray | None = None) -> np.ndarray:
+                tear: float = 8.0, painted: np.ndarray | None = None, progress=None) -> np.ndarray:
     """Fertiges Top-Bottom-Bild: oben das unveraenderte Original, unten das rechte Auge.
 
     painted: im Editor bemalte Pixel. Sie behalten exakt ihre Tiefe, auch einzelne.
@@ -95,7 +95,7 @@ def render_pair(image: np.ndarray, near: np.ndarray, inpaint=None, ipd_mm: float
         ahead = level > behind + 2
         seam = cv2.dilate(hole, np.ones((1, 2 * max(1, w // 4000) + 1), np.uint8)) > 0
         fill = (seam & ~ahead) | (hole > 0)
-        eye = inpaint.fill(eye, fill, (cv2.dilate(hole, size) > 0) & ahead & ~fill)
+        eye = inpaint.fill(eye, fill, (cv2.dilate(hole, size) > 0) & ahead & ~fill, progress)
     # Treppchen an Tiefenkanten ganz leicht glaetten
     cross = np.ones((3, 3), np.uint8)
     edge = (cv2.dilate(level, cross) - cv2.erode(level, cross) > step).astype(np.float32)

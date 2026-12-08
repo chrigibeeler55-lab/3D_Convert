@@ -28,6 +28,9 @@ echo [4/4] Weitere Pakete installieren ...
 
 echo.
 ".venv\Scripts\python.exe" -c "import torch, transformers, numba, cv2; print('NVIDIA-Grafikkarte nutzbar:', 'JA' if torch.cuda.is_available() else 'NEIN')" || (echo FEHLER: Die Pakete lassen sich nicht laden. & pause & exit /b 1)
+rem Symbol "3D Convert" auf dem Desktop anlegen
+set "APPDIR=%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=$env:APPDIR; $s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\3D Convert.lnk'); $s.TargetPath=$d+'.venv\Scripts\pythonw.exe'; $s.Arguments=[char]34+$d+'app.pyw'+[char]34; $s.WorkingDirectory=$d; $s.IconLocation=$d+'icon.ico'; $s.Save()"
 echo.
-echo Fertig. Jetzt Videos auf "3D_Convert_Pico_G3.bat" oder "3D_Convert_Windows.bat" ziehen.
+echo Fertig. Das Programm startet ab jetzt mit dem Symbol "3D Convert" auf dem Desktop.
 pause

@@ -169,3 +169,19 @@ def test_single_painted_pixel_survives_rendering():
     right = render_pair(image, near, painted=painted)[200:]
     dark = np.flatnonzero(right[100, :, 0] < 180)
     assert len(dark) and dark.min() < 198  # der Pixel ist mitgewandert
+
+
+def test_heal_removes_steps_inside_surfaces_but_keeps_object_edges():
+    from vr3d.fine import find_shifts, heal
+
+    h, w = 1000, 2000
+    frame, near = np.full((h, w, 3), 150, np.uint8), np.full((h, w), 0.6, np.float32)
+    near[:400] = 0.75                      # Stufe mitten in einer glatten Wand: Fehler
+    frame[450:600, 900:1000] = 30          # dunkles Objekt: echte Kante
+    near[450:600, 900:1000] = 1.1
+    assert find_shifts(frame, near)[0][395:405].any()
+    healed = heal(frame, near)
+    assert not find_shifts(frame, healed)[0].any()
+    assert np.abs(np.diff(healed[380:420, 100])).max() < 0.05
+    np.testing.assert_allclose(healed[460:590, 910:990], 1.1)
+    np.testing.assert_allclose(healed[460:590, 850:890], 0.6)

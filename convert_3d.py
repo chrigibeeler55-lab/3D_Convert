@@ -58,12 +58,18 @@ VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 PICO_MAX_WIDTH = 5760        # Video
 PICO_MAX_IMAGE_WIDTH = 8192  # Einzelbild
 CACHE = Path(__file__).resolve().parent / "cache"  # berechnete Tiefen fuer den Editor (die letzten 5)
-DEPTH_VERSION = 1
+DEPTH_VERSION = 2
+on_status = None  # vom Fenster gesetzt: on_status(text, anteil 0..1 oder None). Darf Cancelled ausloesen.
 _END = object()
 
 
 class Cancelled(Exception):
     """Der Benutzer hat abgebrochen."""
+
+
+def status(text: str, share: float | None = None) -> None:
+    if on_status:
+        on_status(text, share)
 
 
 def output_path(source: Path, width: int, height: int, test: bool, suffix: str = ".mp4") -> Path:
@@ -140,6 +146,7 @@ def _stage(items, stop: threading.Event, work=None):
 def load_depth_model():
     from vr3d.depth import DepthModel
 
+    status("KI wird geladen (beim ersten Mal mit Download) ...")
     print("Lade KI-Tiefenmodell (beim ersten Mal mit Download) ...", flush=True)
     model = DepthModel(DEPTH_MODEL)
     print(f"KI laeuft auf: {model.device}", flush=True)
@@ -169,8 +176,10 @@ def load_segmenter(model):
         if not loaded:
             from vr3d.scene import Segmenter
 
+            status("Raum-Erkennung wird geladen (beim ersten Mal 1.4 GB Download) ...")
             print("Lade Raum-Erkennung (beim ersten Mal 1.4 GB Download) ...", flush=True)
             loaded.append(Segmenter(model.device))
+            status("Raum wird vermessen ...")
         return loaded[0](view)
     return segment
 
@@ -213,6 +222,7 @@ def image_depth(source: Path, image, model, keep: bool):
             return depth, None if fine is None else fine.astype("float32")
         except Exception:
             cache.unlink(missing_ok=True)
+    status("Tiefenkarte wird berechnet ...")
     estimator = make_estimator(model, IMAGE_DEPTH_DETAIL, 0, THIN_OBJECTS_IMAGE)
     if ROOM_GEOMETRY:
         estimator.segment = load_segmenter(model)
@@ -238,14 +248,18 @@ def refine_room(source: Path, image, depth, seen):
 
     fixes = read_fixes(source)
     color = (image >> 8).astype("uint8") if image.dtype == "uint16" else image
+    status("Feine Tiefe wird geladen (beim ersten Mal mit Download) ...")
     try:
         model = FineDepth()
         with tqdm(unit="Ansicht", desc="Feine Tiefe") as bar:
             def progress(done, total):
                 bar.total = total
                 bar.update(done - bar.n)
+                status(f"Feine Tiefe: Ansicht {done} von {total}", done / total)
             return fine_depth(model, color, seen, flatten(depth, image.shape[1], image.shape[0]), fixes, progress,
                               depth.front.patches)
+    except Cancelled:
+        raise
     except Exception as error:
         print(f"Hinweis: Feine Tiefe nicht verfuegbar ({error})", flush=True)
         return None
@@ -271,12 +285,14 @@ def convert_image(source: Path, model, codec: str, edit=None) -> Path:
         store_edit(source, delta)
     elif delta is not None:
         print("Gespeicherte Korrektur aus dem Editor wird verwendet.", flush=True)
+    status("3D-Bild wird berechnet ...")
     if fine is not None:
         from vr3d.still import render_pair
 
         near = fine if delta is None else (fine + delta).clip(0)
         stereo = render_pair(image, near, load_inpainter(model)(), IPD_MM, PARALLAX_FACTOR,
-                             painted=None if delta is None else delta != 0)
+                             painted=None if delta is None else delta != 0,
+                             progress=lambda done, total: status("3D-Bild wird berechnet ...", done / total))
     else:
         if delta is not None:
             apply_delta(depth, delta, width=width)
@@ -288,6 +304,7 @@ def convert_image(source: Path, model, codec: str, edit=None) -> Path:
         stereo = cv2.resize(stereo, (width, height * 2), interpolation=cv2.INTER_AREA)
     suffix = source.suffix.lower() if source.suffix.lower() in {".png", ".tif", ".tiff"} else ".jpg"
     target = output_path(source, width, height, False, suffix)
+    status("Bild wird gespeichert ...")
     write_image(target, stereo)
     return target
 
@@ -307,6 +324,7 @@ def edit_video(source: Path, info, model, edit) -> None:
             reader.kill()
         if frame is None:
             raise ConvertError(f"Bei Sekunde {seconds:g} konnte kein Bild gelesen werden.")
+        status("Tiefenkarte wird berechnet ...")
         depth = make_estimator(model, DEPTH_DETAIL, 0, False)(frame)
         width = min(info.width, 4096)
         size = (width, round(info.height * width / info.width))
@@ -352,6 +370,7 @@ def convert(source: Path, model, *, codec: str = CODEC, test_seconds: float | No
             width, height = PICO_MAX_WIDTH, round(height * PICO_MAX_WIDTH / width / 2) * 2
     if edit:
         edit_video(source, info, model, edit)
+    status("Video wird vorbereitet ...")
     encoder = choose_encoder(codec, width, height * 2, info.ten_bit)
     print(f"Encoder: {encoder}, {BITRATE_MBPS} Mbit/s", flush=True)
     target = output_path(source, width, height, bool(seconds))

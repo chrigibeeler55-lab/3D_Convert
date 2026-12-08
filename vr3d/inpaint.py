@@ -53,7 +53,8 @@ class Inpainter:
             y = self.model(x, m)[0].permute(1, 2, 0).float().cpu().numpy()
         return np.clip(y * 255, 0, 255)
 
-    def fill(self, img: np.ndarray, hole: np.ndarray, hide: np.ndarray | None = None) -> np.ndarray:
+    def fill(self, img: np.ndarray, hole: np.ndarray, hide: np.ndarray | None = None,
+             progress=None) -> np.ndarray:
         """Ergaenzt hole. hide: Vordergrund, der dafuer nicht als Vorlage dienen darf."""
         h, w = hole.shape
         top = float(np.iinfo(img.dtype).max)
@@ -62,6 +63,8 @@ class Inpainter:
         ramp = np.minimum(np.arange(TILE) + 1, TILE - np.arange(TILE)).clip(0, 128) / 128
         weight = np.outer(ramp, ramp).astype(np.float32) ** 2
         for y in range(0, max(1, h - STEP // 2), STEP):
+            if progress:
+                progress(y, h)
             rows = np.arange(y, y + TILE) - (TILE - STEP) // 2
             inside = (rows >= 0) & (rows < h)
             rows = np.clip(rows, 0, h - 1)

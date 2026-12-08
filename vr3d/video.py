@@ -12,6 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
+# Ohne das blitzt unter Windows fuer jeden FFmpeg-Aufruf ein schwarzes Fenster auf
+_HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 class ConvertError(RuntimeError):
     """Fehler mit einer Meldung, die der Benutzer direkt verstehen soll."""
@@ -66,7 +69,7 @@ def _frame_rate(average: str | None, nominal: str | None) -> Fraction:
 def probe(path: Path) -> VideoInfo:
     result = subprocess.run(
         [find_tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace")
+        capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_HIDDEN)
     if result.returncode:
         raise ConvertError(f"Datei ist nicht lesbar: {result.stderr.strip()[-300:]}")
     data = json.loads(result.stdout)
@@ -103,7 +106,7 @@ class _Process:
 
     def __init__(self, args: list[str], **pipes):
         self.log = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen(args, stderr=self.log, **pipes)
+        self.proc = subprocess.Popen(args, stderr=self.log, creationflags=_HIDDEN, **pipes)
 
     def error_text(self) -> str:
         self.log.seek(0)
@@ -195,7 +198,7 @@ def choose_encoder(codec: str, width: int, height: int, ten_bit: bool) -> str:
              "-i", f"color=gray:s={width}x{height}:r=30", "-frames:v", "2",
              "-pix_fmt", _pixel_format(name, ten_bit), "-c:v", name, *options,
              "-b:v", "50M", "-f", "null", "-"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
+            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_HIDDEN)
         if test.returncode == 0:
             return name
         errors.append(f"{name}: {test.stderr.strip().splitlines()[0] if test.stderr.strip() else 'Fehler'}")

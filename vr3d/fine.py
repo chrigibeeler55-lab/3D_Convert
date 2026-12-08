@@ -223,8 +223,10 @@ def _compose(frame, seen, near, usual, covered, level, fixes, patches) -> np.nda
     columns = cv2.dilate(columns, np.ones((1, 4 * W // 360), np.uint8))[:, W:2 * W]
     differ = np.maximum(cv2.dilate(differ, np.ones((45, 45), np.uint8)), columns)
     old = cv2.resize(differ, (w, h), interpolation=cv2.INTER_NEAREST) > 0
-    old |= ~covered | (lat > math.radians(27)) | (lat < -math.radians(44)) | (result <= 0.03)
+    doors = cv2.resize(columns, (w, 1), interpolation=cv2.INTER_NEAREST)[0] > 0
+    old |= (~covered & (lat < math.radians(25))) | (lat < -math.radians(44)) | (result <= 0.03)
     result = np.where(old, usual, result).astype(np.float32)
+    result = _build_top(frame, result, doors, level, big("leaves"))
 
     for patch in patches:  # Kabel und Haengelampen sind schon exakt freigestellt
         if patch.kind == "lampe":
@@ -234,6 +236,7 @@ def _compose(frame, seen, near, usual, covered, level, fixes, patches) -> np.nda
             solid = cv2.dilate(solid, np.ones((1, 3), np.uint8)) > 0
             grid = np.ix_(np.arange(patch.y, patch.y + tall), np.arange(patch.x - 2, patch.x + wide + 2) % w)
             result[grid] = np.where(solid & (value > result[grid]), value, result[grid])
+    result = heal(frame, result)
     for fix in fixes:  # Hinweise aus der Korrekturdatei
         value = ROOM_EYE_HEIGHT / fix["meter"]
         if fix["art"] == "pflanze":
@@ -244,6 +247,130 @@ def _compose(frame, seen, near, usual, covered, level, fixes, patches) -> np.nda
             part = result[patch.y:patch.y + patch.alpha.shape[0], patch.x:patch.x + patch.alpha.shape[1]]
             part[patch.alpha > 0.5] = value
     return result
+
+
+def _build_top(frame, near, doors, level, leaves) -> np.ndarray:
+    """Oben ist alles einfache Geometrie: senkrechte Waende und Pfosten, darueber die ebene Decke.
+
+    Ausgerechnet statt geschaetzt gibt es dort keine Stufen. doors: Spalten mit Glastueren; hinter
+    der Scheibe laeuft die Decke (z. B. eines Balkons) als Ebene weiter.
+    """
+    h, w = near.shape
+    lat = latitudes(h)
+    plane = (np.tan(np.clip(lat, 0, 1.5)) * level).astype(np.float32)
+
+    def row(degrees):
+        return int((90 - degrees) / 180 * h)
+
+    wall = np.median(near[row(25):row(21):4], axis=0)
+    wall = np.where(wall > 1.04 * level * math.tan(math.radians(23)), wall, 0)
+    # Die Oeffnung reicht bis zur echten Kante (Vorhang, Rahmen): Unter einer Wand geht es nicht ins Freie
+    open_below = np.min(near[row(12):row(-2):4], axis=0) < 0.5 * np.maximum(wall, 0.2)
+    reach = 2 * round(6 * w / 360) + 1
+    close = cv2.dilate(np.tile(doors.astype(np.uint8)[None], (1, 3)), np.ones((1, reach), np.uint8))[0, w:2 * w] > 0
+    doors = doors | (close & open_below)
+    top = np.maximum(wall[None], plane)
+    weight = _step(lat, math.radians(21), math.radians(25))
+    # Glastueren: nur Pfosten sind ueber die ganze Hoehe gleich nah
+    band = near[row(8):row(-12):4]
+    middle = np.median(band, axis=0)
+    post = (np.mean(np.abs(band / np.maximum(middle, 1e-3) - 1) < 0.06, axis=0) > 0.65) & (middle > 0.3)
+    top_door = np.maximum(np.where(post, middle, 0)[None], plane)
+    weight_door = _step(lat, math.radians(3), math.radians(11)) * ((near > 0.12) | (lat > math.radians(27))) * (leaves < 0.1)
+    top, weight = np.where(doors[None], top_door, top), np.where(doors[None], weight_door, weight)
+    result = (near * (1 - weight) + top * weight).astype(np.float32)
+    # Ein Pfosten ist durchgehend gleich nah, auch wo sich etwas in der Scheibe daneben spiegelt
+    # (unten geht er von selbst in den Boden ueber, der dort noch naeher ist)
+    part = result[row(11):]
+    part[:] = np.where(post & doors, np.maximum(part, middle), part)
+    foot = np.maximum(middle, np.tan(np.clip(-lat, 0, 1.5)))
+    result = np.where(post & doors & (lat < -math.radians(12)) & (result < 1.3 * foot), foot, result).astype(np.float32)
+    # Schwelle: Ein schmaler, unscharfer Wulst quer vor der Scheibe knickt sonst die Bodenfugen
+    ground = np.tan(np.clip(-lat, 0.01, 1.5)).astype(np.float32)
+    ratio = result / ground
+    ridge = ((ratio > 1.02) & (ratio < 1.35) & doors & ~post & (lat < -math.radians(28)) & (lat > -math.radians(60))).astype(np.uint8)
+    body = cv2.morphologyEx(ridge, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (round(w / 80) | 1,) * 2))
+    ridge[cv2.dilate(body, np.ones((round(w / 130) | 1,) * 2, np.uint8)) > 0] = 0
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ridge)
+    flat = (stats[:, 2] > 2.5 * stats[:, 3]) & (stats[:, 2] > w / 35)
+    flat[0] = False
+    result = np.where(flat[labels], np.broadcast_to(ground, result.shape), result).astype(np.float32)
+    return _snap_borders(frame, result, doors)
+
+
+def _snap_borders(frame, near, doors) -> np.ndarray:
+    """Rand einer Glastuer (Vorhang, Wand) genau auf die Kante im Bild legen.
+
+    Bleiben dort ein paar Pixel Vorhang beim Hintergrund, entsteht daneben ein Geisterstreifen.
+    """
+    h, w = near.shape
+    back, reach, beyond = round(w / 2000), round(w / 530), round(w / 570)
+    top, bottom = round(h * 0.3), round(h * 0.72)
+    result = near.copy()
+    for border in np.flatnonzero(doors != np.roll(doors, 1)):
+        side = 1 if doors[border] else -1  # Richtung in die Oeffnung hinein
+        first = border if side > 0 else border - 1
+        cols = (first + side * np.arange(-back - 1, reach + beyond + 2)) % w
+        view = cv2.GaussianBlur(frame[top:bottom][:, cols].astype(np.float32), (1, 41), 0.01, sigmaY=9)
+        change = np.abs(np.diff(view, axis=1)).max(axis=2)[:, :back + reach + 1]
+        edge = np.argmax(change, axis=1)
+        sure = change.max(axis=1) > np.maximum(3.0, 2.5 * np.median(change, axis=1))
+        if sure.mean() < 0.5:
+            continue
+        rows = np.arange(bottom - top)
+        edge = np.interp(rows, rows[sure], edge[sure]).astype(np.float32)
+        edge = np.rint(cv2.medianBlur(np.rint(edge).astype(np.uint8)[:, None], 61)[:, 0]).astype(int)
+        strip = near[top:bottom][:, cols]
+        wall, outside = strip[:, :1], strip[rows, edge + beyond][:, None]
+        jump = wall > 1.25 * outside
+        place = np.arange(len(cols))[None]
+        new = np.where(jump & (place <= edge[:, None]), wall, strip)
+        high = (rows + top < h // 2)[:, None]
+        new = np.where(jump & high & (place > edge[:, None]) & (place < edge[:, None] + beyond), np.minimum(strip, outside), new)
+        result[np.ix_(np.arange(top, bottom), cols)] = new
+    return result
+
+
+def find_shifts(frame, near):
+    """Tiefenspruenge, wo im Bild gar keine Kante ist: Dort wuerde sich die Flaeche sichtbar verschieben.
+
+    Liefert (fehlerhafte Pixel, echte Objektkanten).
+    """
+    h, w = near.shape
+    lab = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2LAB), (0, 0), 1.2)
+    near_by = np.ones((round(w / 890) | 1,) * 2, np.uint8)
+    contrast = cv2.subtract(cv2.dilate(lab, near_by), cv2.erode(lab, near_by)).max(axis=2)
+    lat = latitudes(h)
+    shift = near * np.cos(lat) * (w / 8000) * 50.9
+    cross = np.ones((5, 5), np.uint8)
+    size = cv2.dilate(shift, cross) - cv2.erode(shift, cross)
+    jump = (size > 1.6) & (np.abs(lat) < math.radians(75))
+    # Grosse Spruenge sind echte Kanten, auch ohne Kontrast (weisser Pfosten vor weissem Himmel)
+    real = cv2.dilate((size > 10).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    faults = cv2.morphologyEx((jump & (contrast < 9) & ~real).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(faults)
+    keep = np.maximum(stats[:, 2], stats[:, 3]) > w / 360
+    keep[0] = False
+    return keep[labels], (jump & (contrast >= 14)) | real
+
+
+def heal(frame, near) -> np.ndarray:
+    """Glaettet Stufen mitten in Flaechen. Echte Objektkanten bleiben unberuehrt."""
+    h, w = near.shape
+    degree = w / 360
+    for width in (0.5, 0.9, 1.5):
+        faults, edges = find_shifts(frame, near)
+        if not faults.any():
+            break
+        size = round(2 * width * degree) | 1
+        zone = cv2.dilate(faults.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+        zone[cv2.dilate(edges.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0] = 0
+        # nie ueber eine echte Kante hinweg mitteln: Vordergrund und Hintergrund bleiben getrennt
+        around = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        zone[cv2.dilate(near, around) - cv2.erode(near, around) > 0.2] = 0
+        weight = np.minimum(cv2.GaussianBlur(zone.astype(np.float32), (0, 0), 0.25 * width * degree) * 1.3, 1) * zone
+        near = (near * (1 - weight) + cv2.GaussianBlur(near, (0, 0), 0.45 * width * degree) * weight).astype(np.float32)
+    return near
 
 
 def flatten(depth, width: int, height: int) -> np.ndarray:

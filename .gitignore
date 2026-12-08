@@ -8,3 +8,5 @@ __pycache__/
 models/
 cache/
 *_tiefe*.npz
+
+*.log
