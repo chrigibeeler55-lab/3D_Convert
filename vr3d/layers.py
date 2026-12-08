@@ -324,7 +324,7 @@ def draw_layer(img, alpha, shift, out, mirrored, limit, table, ahead):
             if a <= 0.004:
                 continue
             target = width - 1 - i if mirrored else i
-            if ahead[y, target] > 1.15 * best[i] + 2.0:  # etwas steht davor
+            if ahead[y, target] > 1.05 * best[i] + 1.0:  # etwas steht davor
                 continue
             sharp = alpha[y, x1] > 0.98 and alpha[y, x2] > 0.98
             phase = int(f * phases + 0.5)

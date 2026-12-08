@@ -173,6 +173,7 @@ class DepthEstimator:
     def __init__(self, model, view_width: int, smoothing: float, people=None, details: bool = False,
                  rooms: bool = True, segment=None):
         self.model, self.people, self.details = model, people, details
+        self.inpaint, self.fixes = None, ()  # nur fuer Bilder: Bild-Ergaenzung und Benutzer-Hinweise
         self.segment = segment  # erkennt Fenster, Pflanzen und Moebel (nur fuer Bilder)
         self.rooms, self.views = rooms, PanoramaViews(view_width)
         self.pad = self.views.width // 20
@@ -216,7 +217,8 @@ class DepthEstimator:
                 lamp.near = lamp.near + np.float32(extra)
             if self.room and self.seen:
                 color = (frame >> 8).astype(np.uint8) if frame.dtype == np.uint16 else frame
-                depth, plants = scene.refine(self.model, self.seen, color, depth, self.ceiling)
+                depth, plants = scene.refine(self.model, self.seen, color, depth, self.ceiling,
+                                              self.inpaint() if self.inpaint else None, self.fixes)
                 lamps = plants + lamps
         motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:

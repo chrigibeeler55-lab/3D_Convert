@@ -170,6 +170,23 @@ def load_segmenter(model):
     return segment
 
 
+def load_inpainter(model):
+    """Bild-Ergaenzung, geladen erst wenn sie gebraucht wird. None, wenn das nicht geht."""
+    loaded = []
+
+    def get():
+        if not loaded:
+            from vr3d.inpaint import Inpainter
+
+            try:
+                loaded.append(Inpainter(model.device))
+            except Exception as error:  # z. B. kein Internet beim ersten Mal
+                print(f"Hinweis: Bild-Ergaenzung nicht verfuegbar ({error})", flush=True)
+                loaded.append(None)
+        return loaded[0]
+    return get
+
+
 def make_renderer(width: int, height: int):
     from vr3d.stereo import StereoRenderer
 
@@ -189,18 +206,16 @@ def convert_image(source: Path, model, codec: str) -> Path:
     renderer = make_renderer(width, height)
     estimator = make_estimator(model, IMAGE_DEPTH_DETAIL, 0, THIN_OBJECTS_IMAGE)
     if ROOM_GEOMETRY:
-        estimator.segment = load_segmenter(model)
+        from vr3d.scene import read_fixes
+
+        estimator.segment, estimator.inpaint = load_segmenter(model), load_inpainter(model)
+        estimator.fixes = read_fixes(source)
     depth = estimator(image)
+    if depth.room:
+        renderer.inpaint = estimator.inpaint()
     estimator.segment = None  # Grafikspeicher freigeben
     if getattr(model, "device", "") == "cuda":
         model.torch.cuda.empty_cache()
-    if depth.room:
-        from vr3d.inpaint import Inpainter
-
-        try:
-            renderer.inpaint = Inpainter(model.device)
-        except Exception as error:  # z. B. kein Internet beim ersten Mal
-            print(f"Hinweis: Bild-Ergaenzung nicht verfuegbar ({error})", flush=True)
     stereo = renderer.render(image, depth)
     if codec == "pico" and width > PICO_MAX_IMAGE_WIDTH:
         height, width = round(height * PICO_MAX_IMAGE_WIDTH / width), PICO_MAX_IMAGE_WIDTH

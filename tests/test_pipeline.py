@@ -328,3 +328,30 @@ def test_inpainting_covers_whole_gap_without_displacing():
     assert 12 <= hole[1].sum() <= 13 and hole[1, 151:161].all()
     assert np.array_equal(out[1, 100:150], img[1, 100:150])
     assert hide[1, 163:165].all()
+
+
+def test_user_fixes_are_read_and_applied(tmp_path):
+    from vr3d.scene import _twigs, read_fixes
+
+    picture = tmp_path / "Küche.png"
+    assert read_fixes(picture) == []
+    fix = {"art": "aeste", "meter": 6.4, "ecken": [[10, 10], [40, 10], [40, 60], [10, 60]]}
+    (tmp_path / "Küche_korrektur.json").write_text(json.dumps([fix]), encoding="utf-8")
+    assert read_fixes(picture) == [fix]
+    frame = np.full((200, 400, 3), 215, np.uint8)
+    frame[60:64, 60:140] = (90, 120, 190)
+    patch = _twigs(frame, fix)
+    assert (patch.x, patch.y) == (40, 20) and abs(patch.near[0, 0] - 0.25) < 0.001
+    assert patch.alpha[41:43, 30:90].min() > 0.8 and patch.alpha[70:].max() == 0
+
+
+def test_floor_lamp_is_upright():
+    from vr3d.scene import _upright_lamps
+
+    lamps, depth = np.zeros((400, 800), np.float32), np.full((400, 800), 0.1, np.float32)
+    lamps[160:260, 300:330] = 1
+    depth[160:260, 300:330] = np.linspace(0.45, 0.35, 100)[:, None]
+    depth[230:260, 300:330] = 0.35
+    result = _upright_lamps(lamps, depth)
+    assert np.all(np.abs(result[165:255, 305:325] - 0.35) < 0.015)
+    assert np.array_equal(result[:, :290], depth[:, :290])

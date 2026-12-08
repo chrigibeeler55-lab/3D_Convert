@@ -4,7 +4,9 @@ Erkennung: DPT-Large, trainiert auf ADE20K (Intel/dpt-large-ade, Apache-2.0).
 """
 from __future__ import annotations
 
+import json
 import math
+import unicodedata
 
 import cv2
 import numpy as np
@@ -14,6 +16,7 @@ from .room import _run, _sample, _step, _tile, latitudes
 
 SEGMENTER = "Intel/dpt-large-ade"
 SIZE = 640
+ROOM_EYE_HEIGHT = 1.6  # Meter, wie in stereo.py
 GROUPS = {  # Klassennummern von ADE20K
     "window": [8, 2, 4, 16, 1, 9, 21], "leaves": [17, 66], "floor": [3, 28, 29, 6, 11, 13, 52], "ceiling": [5],
     "picture": [22, 27, 89, 141, 130, 143],
@@ -240,8 +243,12 @@ def cut_leaves(color: np.ndarray, chance: np.ndarray, degree: float) -> np.ndarr
     return alpha * np.where(spread < 12 ** 2, _step(same, 7, 14), 1).astype(np.float32)
 
 
-def refine(model, seen: dict, frame: np.ndarray, near: np.ndarray, ceiling: float | None):
-    """Feine Tiefe in Bildgroesse und freigestellte Pflanzen."""
+def refine(model, seen: dict, frame: np.ndarray, near: np.ndarray, ceiling: float | None,
+           inpaint=None, fixes=()):
+    """Feine Tiefe in Bildgroesse und freigestellte Pflanzen.
+
+    fixes: Hinweise des Benutzers, siehe read_fixes.
+    """
     w = frame.shape[1]
     h, degree = frame.shape[0], w / 360
     things = (np.maximum(seen["things"], seen["leaves"]) * (seen["picture"] < 0.25)).astype(np.float32)
@@ -297,11 +304,44 @@ def refine(model, seen: dict, frame: np.ndarray, near: np.ndarray, ceiling: floa
     result = cv2.morphologyEx(result, cv2.MORPH_CLOSE, np.ones((1, round(0.3 * degree) | 1), np.uint8))
     plain = np.where(glass, base * (1 - blend) + fine * blend, result)
 
-    patches = _cords(picture, cv2.resize(seen["lamp"], (w, h)), plain)
+    lamp = cv2.resize(seen["lamp"], (w, h))
+    result, plain = _upright_lamps(lamp, result), _upright_lamps(lamp, plain)
+    patches, scales = _cords(picture, lamp, plain, ceiling)
+    for (x, y, wide, tall), value, scale in scales:  # Lampe haengt genau unter ihrem Deckenanschluss
+        pad, side = round(0.5 * degree), round(0.3 * wide)
+        grid = np.ix_(np.arange(y - pad, y + tall + pad), np.arange(x - side, x + wide + side) % w)
+        for depth in (result, plain):
+            body = np.abs(depth[grid] / value - 1) < 0.15
+            depth[grid] = np.where(body, depth[grid] * scale, depth[grid])
+    known = np.zeros((h, w), np.float32)
+    for fix in fixes:
+        if fix["art"] == "pflanze":
+            cv2.fillPoly(known, [_corners(fix, w, h)], ROOM_EYE_HEIGHT / fix["meter"])
+    plate, clear = None, np.zeros((h, w), bool)
     open_air = cv2.resize(cv2.GaussianBlur(seen["window"], (0, 0), 1.5 * seen["window"].shape[1] / 360), (w, h))
-    for box in _pieces(leaves > 0.45, round(1.6 * degree), int((1.2 * degree) ** 2)):
+    if inpaint:  # Bild ohne Pflanzen: was davon abweicht, ist Pflanze
+        size = round(1.6 * degree) | 1
+        hole = cv2.dilate((leaves > 0.12).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
+        plate = inpaint.fill(picture, hole)
+        # Tiefe hinter den Pflanzen: aus dem Bild ohne Pflanzen, nicht daran vorbei geraten
+        behind, power = zoom_in(model, plate, near, cv2.resize(hole.astype(np.float32), (w // 2, h // 2)), min(w, 6000))
+        behind, power = cv2.resize(behind, (w, h)), cv2.resize(power, (w, h))
+        behind = np.where((lat < -math.radians(5)) & (np.abs(behind - floor) < 0.15 * floor), floor, behind)
+        at_lamp = cv2.dilate(lamp, np.ones((round(0.8 * degree),) * 2, np.uint8)) > 0.15
+        clear = hole & (power > 0.05) & (open_air < 0.45) & ~glass & ~at_lamp
+        amount = np.minimum(cv2.GaussianBlur(clear.astype(np.float32), (0, 0), 0.2 * degree) * 2, 1) * clear
+        result = straighten_posts(plate, (result * (1 - amount) + behind * amount).astype(np.float32), ceiling)
+    wrong = (known > 0) & (result > 0.97 * known)  # dort hielt die KI die Pflanze fuer naeher
+    result = np.where(wrong, 0.97 * known, result).astype(np.float32)
+    for box in _pieces(leaves > (0.2 if plate is not None else 0.45), round(1.6 * degree), int((1.2 * degree) ** 2)):
         color, chance = np.ascontiguousarray(_cut(picture, box)), np.ascontiguousarray(_cut(leaves, box))
         alpha = cut_leaves(color, chance, degree)
+        if plate is not None:
+            alpha = compare(color, np.ascontiguousarray(_cut(plate, box)), alpha)
+            dark = 55 - cv2.cvtColor(color.astype(np.float32) / 255, cv2.COLOR_BGR2LAB)[..., 0]
+            alpha = np.where(_cut(known, box) > 0, np.maximum(alpha, _step(dark, 0, 12)), alpha)
+            alpha = (alpha * (_cut(lamp, box) < 0.3) 
+                     * _only_own(leaves, box, round(1.6 * degree), int((1.2 * degree) ** 2))).astype(np.float32)
         solid = (alpha > 0.9) & (chance > 0.5)
         if solid.sum() < 200:
             continue
@@ -313,16 +353,29 @@ def refine(model, seen: dict, frame: np.ndarray, near: np.ndarray, ceiling: floa
         own = (cv2.GaussianBlur(depth * good, (0, 0), sigma) + 0.02 * middle) / (spread + 0.02)
         x, y, wide, tall = box
         grid = np.ix_(np.arange(y, y + tall), np.arange(x, x + wide) % w)
+        if wide < 16 * degree:  # kleine Pflanze: so weit weg wie ihr Topf, auch wo Zweige ueber eine Wand hinausragen
+            rows = np.flatnonzero(((alpha > 0.5) & (chance > 0.2)).sum(axis=1) > 2)
+            foot = slice(y + rows[-1] + round(0.3 * degree), y + rows[-1] + round(2 * degree))
+            stem = x + int(np.median(np.flatnonzero((alpha[rows[-1] - round(0.6 * degree):rows[-1] + 1] > 0.5).any(axis=0))))
+            pot = plain[foot][:, np.arange(stem - round(0.5 * degree), stem + round(0.5 * degree)) % w]
+            pot = float(np.median(pot))
+            own = np.full_like(own, pot if 0.85 < pot / middle < 1.25 else middle)
+        own = np.where(known[grid] > 0, known[grid], own)
         # Hintergrund hinter den Blaettern: Tiefe der naechsten freien Stelle
         hide = cv2.dilate((alpha > 0.1).astype(np.uint8), np.ones((5, 5), np.uint8))
         # Nur rund um die Blaetter; was davor steht (Rahmen, Vorhang), bleibt unveraendert
         here = result[grid]
         near_leaves = (cv2.dilate(chance, np.ones((round(0.5 * degree) | 1,) * 2, np.uint8)) > 0.3) | (hide > 0)
         ahead = cv2.dilate((here > 1.3 * own).astype(np.uint8), np.ones((1, 9), np.uint8)) > 0
+        if plate is not None:
+            ahead &= alpha < 0.5  # die Blaetter selbst sind sicher erkannt
         soft = near_leaves & ~ahead & (here > 0.8 * own) & (chance > 0.1) & (open_air[grid] > 0.45)  # unscharfe Reste der Pflanze
-        result[grid] = np.where(ahead, here, _fill(here, ((hide > 0) | soft | ahead).astype(np.uint8)))
+        result[grid] = np.where(ahead | clear[grid], here, _fill(here, ((hide > 0) | soft | ahead).astype(np.uint8)))
         alpha = np.where(ahead, 0, alpha).astype(np.float32)
-        patches.append(Patch(x, y, alpha, np.round(own * 50) / 50))
+        patches.append(Patch(x, y, alpha, np.round(own * 100) / 100))
+    for fix in fixes:
+        if fix["art"] == "aeste":
+            patches.append(_twigs(picture, fix))
     return result.astype(np.float32), patches
 
 
@@ -404,10 +457,109 @@ def straighten_posts(frame: np.ndarray, depth: np.ndarray, ceiling: float | None
     return result
 
 
-def _cords(frame, lamps, depth) -> list[Patch]:
+def read_fixes(image_path) -> list[dict]:
+    """Hinweise zu einem Bild aus <Bildname>_korrektur.json neben dem Bild.
+
+    Manches verraet ein einzelnes Foto nicht, z. B. ob eine Pflanze in der Vase steht oder
+    weit dahinter. Ein Eintrag: {"art": "pflanze" oder "aeste" (braune Zweige),
+    "meter": Entfernung, "ecken": [[x, y], ...] in Prozent der Bildbreite und Bildhoehe}
+    """
+    wanted = unicodedata.normalize("NFC", f"{image_path.stem}_korrektur.json")  # Umlaute gibt es in zwei Schreibweisen
+    path = next((file for file in image_path.parent.glob("*_korrektur.json")
+                 if unicodedata.normalize("NFC", file.name) == wanted), None)
+    if path is None:
+        return []
+    fixes = json.loads(path.read_text(encoding="utf-8"))
+    for fix in fixes:
+        if fix["art"] not in ("pflanze", "aeste") or fix["meter"] <= 0 or len(fix["ecken"]) < 3:
+            raise ValueError(f"Eintrag in {path.name} ist ungueltig: {fix}")
+    print(f"Korrekturen aus {path.name}: {len(fixes)}", flush=True)
+    return fixes
+
+
+def _corners(fix, w, h) -> np.ndarray:
+    return np.rint(np.array(fix["ecken"], float) / 100 * (w, h)).astype(np.int32)
+
+
+def _twigs(frame, fix) -> Patch:
+    """Braune Zweige im angegebenen Bereich anhand ihrer roetlichen Farbe freistellen."""
+    corners = _corners(fix, frame.shape[1], frame.shape[0])
+    (x, y), (right, bottom) = corners.min(axis=0), corners.max(axis=0)
+    part = frame[y:bottom, x:right]
+    area = cv2.fillPoly(np.zeros(part.shape[:2], np.uint8), [corners - (x, y)], 1)
+    lab = cv2.GaussianBlur(cv2.cvtColor(part.astype(np.float32) / 255, cv2.COLOR_BGR2LAB), (0, 0), 0.7)
+    red = lab[..., 1]
+    extra = red - cv2.erode(cv2.GaussianBlur(red, (0, 0), 1), np.ones((15, 15), np.uint8))
+    alpha = _step(red, 4, 8) * _step(extra, 3, 6) * _step(lab[..., 0], 22, 32) * area
+    return Patch(int(x), int(y), alpha.astype(np.float32),
+                 np.full(alpha.shape, round(ROOM_EYE_HEIGHT / fix["meter"], 3), np.float32))
+
+
+def _only_own(leaves, box, pad, smallest) -> np.ndarray:
+    """Gehoert ein Pixel zur Pflanze dieses Ausschnitts oder naeher zu einer Nachbarpflanze?"""
+    x, y, wide, tall = box
+    top, bottom = min(pad, y), min(pad, leaves.shape[0] - y - tall)
+    area = _cut(leaves, (x - pad, y - top, wide + 2 * pad, tall + top + bottom)) > 0.2
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(area.astype(np.uint8))
+    left, up, w, h, size = stats.T
+    inside = (left >= pad) & (up >= top) & (left + w <= pad + wide) & (up + h <= top + tall)
+    inside[0] = False
+    if not inside.any():
+        return np.ones((tall, wide), bool)
+    main = int(np.argmax(size * inside))
+    own = inside & ((size < smallest) | (np.arange(len(size)) == main))
+    other = ~own
+    other[0] = False
+    if not other.any():
+        return np.ones((tall, wide), bool)
+    to_own, to_other = (cv2.distanceTransform((~pick[labels]).astype(np.uint8), cv2.DIST_L2, 5) for pick in (own, other))
+    return (to_own <= to_other)[top:top + tall, pad:pad + wide]
+
+
+def compare(color, plate, rough) -> np.ndarray:
+    """Pflanze = Unterschied zum Bild ohne Pflanze. Vor unruhigem Hintergrund hilft die grobe Maske."""
+    new, old = (cv2.cvtColor(img.astype(np.float32) / 255, cv2.COLOR_BGR2LAB) for img in (color, plate))
+    change = np.sqrt((((new - old) * (0.6, 1.6, 1.6)) ** 2).sum(axis=2)).astype(np.float32)
+    light = old[..., 0]
+    busy = cv2.GaussianBlur(np.abs(light - cv2.GaussianBlur(light, (0, 0), 3)), (0, 0), 8)
+    strength = change / (1 + 0.4 * busy)
+    fine = _step(strength, 6, 12)
+    # duenne Stiele sind schwach zu sehen, haengen aber an deutlich erkannten Blaettern
+    beside = cv2.dilate((fine > 0.8).astype(np.uint8), np.ones((9, 9), np.uint8))
+    fine = np.maximum(fine, _step(strength, 3, 6.5) * beside)
+    wild = _step(busy, 2.5, 4.5)
+    return (fine * (1 - wild) + rough * _step(change, 3, 7) * wild).astype(np.float32)
+
+
+def _upright_lamps(lamps, depth) -> np.ndarray:
+    """Eine Stehlampe ist oben gleich weit weg wie unten."""
+    h, w = lamps.shape
+    degree, result = w / 360, depth.copy()
+    for box in _pieces(lamps > 0.5, 0, int((2 * degree) ** 2)):
+        x, y, wide, tall = box
+        if tall < 1.5 * wide or y + tall < h / 2:
+            continue
+        pad = round(0.6 * degree)
+        x, wide, top, bottom = x - pad, wide + 2 * pad, max(0, y - pad), y + tall
+        core = _cut(lamps, (x, top, wide, bottom - top)) > 0.6
+        grid = np.ix_(np.arange(top, bottom), np.arange(x, x + wide) % w)
+        part = result[grid]
+        rows = np.array([np.median(line[mask]) if mask.sum() > 4 else np.nan for line, mask in zip(part, core)])
+        good = np.flatnonzero(np.isfinite(rows))
+        if len(good) < degree:
+            continue
+        rows = np.interp(np.arange(len(rows)), good, rows[good])
+        foot = float(np.median(rows[int(0.65 * len(rows)):]))
+        rows = cv2.blur(rows.astype(np.float32)[:, None], (1, pad | 1))
+        body = (np.abs(part / rows - 1) < 0.18) & (np.abs(rows / foot - 1) < 0.4)
+        result[grid] = np.where(body, part * foot / rows, part)
+    return result
+
+
+def _cords(frame, lamps, depth, ceiling):
     """Kabel ueber Haengelampen: gerade Linie in der Tiefe der Lampe, von der Lampe bis zur Decke."""
     h, w = lamps.shape
-    degree, patches = w / 360, []
+    degree, patches, scales = w / 360, [], []
     for box in _pieces((lamps > 0.5) & (latitudes(h) > 0), 0, int((0.8 * degree) ** 2)):
         x, y, wide, tall = box
         if wide < 0.6 * tall or wide > 25 * degree:  # Stehlampen und Schienen haengen nicht
@@ -443,8 +595,12 @@ def _cords(frame, lamps, depth) -> list[Patch]:
         alpha = np.zeros((rows, 2 * width + 1), np.float32)
         core = line[start:, max(0, column - width):column + width + 1].mean(axis=0)
         alpha[:, :len(core)] = np.clip((core / core.max() - 0.35) / 0.3, 0, 1)[None]
+        hook = math.tan(float(latitudes(h)[top + start, 0])) * (ceiling or 0)
+        if 0.7 < hook / near < 1.4:
+            scales.append((box, near, hook / near))
+            near = hook
         patches.append(Patch(region[0] + column - width, top + start, alpha, np.full(alpha.shape, round(near, 3), np.float32)))
-    return patches
+    return patches, scales
 
 
 def _fill(values: np.ndarray, hidden: np.ndarray) -> np.ndarray:

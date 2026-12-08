@@ -147,3 +147,12 @@ ffmpeg -i video_3D_TB_8K.mp4 -vf scale=5760:5760:flags=lanczos -c:v hevc_nvenc -
 - 10-Bit-Quellen bleiben nur mit H.265 in 10 Bit.
 
 Tests für Entwickler: `pip install pytest`, dann `python -m pytest tests`.
+
+## Korrekturen für ein einzelnes Bild
+
+Manches verrät ein Foto nicht, z. B. ob eine Pflanze in der Vase steht oder weit dahinter. Dafür kann neben
+`Bild.png` eine Datei `Bild_korrektur.json` liegen. Sie wird automatisch verwendet:
+
+    [{"art": "pflanze", "meter": 8.9, "ecken": [[16.8, 49.3], [18.7, 49.3], [18.7, 53.9]]}]
+
+`art` ist `pflanze` oder `aeste` (braune Zweige), `ecken` sind Punkte in Prozent der Bildbreite und Bildhöhe.
