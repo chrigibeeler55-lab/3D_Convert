@@ -37,6 +37,7 @@ Der zuerst verwendete Guided Filter erzeugte an Pfosten und Laternen einen Hof.
 | `vr3d/details.py` | dünne Gegenstände und Hängelampen samt Seilen nachrechnen |
 | `vr3d/people.py` | Personen finden, verfolgen und einzeln nachrechnen |
 | `vr3d/layers.py` | Personen und Lampen pixelgenau freistellen, Hintergrund dahinter ergänzen |
+| `vr3d/room.py` | Innenräume: Tiefe am Boden eichen, Boden und Decke ebnen, durch Glastüren schauen |
 | `vr3d/stereo.py` | Objektkanten, Stereo-Bilder, Lückenfüllung |
 | `vr3d/video.py` | Lesen und Schreiben mit FFmpeg |
 | `vr3d/image.py` | Bilder lesen und schreiben |

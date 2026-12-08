@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from . import room
 from .details import add_thin_objects
 from .layers import Front
 
@@ -79,10 +80,13 @@ class PanoramaViews:
                                    cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
         return views
 
+    def layers(self, depths) -> list[np.ndarray]:
+        return [cv2.remap(depth * np.cos(self.side).astype(np.float32), *maps, cv2.INTER_LINEAR)
+                for depth, maps in zip(depths, self.maps)]
+
     def merge(self, depths: list[np.ndarray]) -> np.ndarray:
         """Gleicht die Ansichten aneinander an und blendet sie ineinander."""
-        layers = [cv2.remap(depth * np.cos(self.side).astype(np.float32), *maps, cv2.INTER_LINEAR)
-                  for depth, maps in zip(depths, self.maps)]
+        layers = self.layers(depths)
         gain, offset = self._match(layers)
         return sum(np.maximum(layer * g + o * cos, 0) * below * w for layer, g, o, cos, below, w
                    in zip(layers, gain, offset, self.cosines, self.below, self.weights)).astype(np.float32)
@@ -160,14 +164,16 @@ class Depth:
     trust: np.ndarray | None = None    # 0..1: Wie sicher ist diese Verschiebung?
     people: np.ndarray | None = None   # 0..1: Person samt Umgebung (nicht nachschaerfen)
     front: Front | None = None         # freigestellte Personen und Lampen
+    room: bool = False                 # Innenraum: Tiefe ist geeicht, natuerliche Parallaxe
 
 
 class DepthEstimator:
     """Frame rein, stabile und nahtlose (kleine) Tiefenkarte raus."""
 
-    def __init__(self, model, view_width: int, smoothing: float, people=None, details: bool = False):
+    def __init__(self, model, view_width: int, smoothing: float, people=None, details: bool = False,
+                 rooms: bool = True):
         self.model, self.people, self.details = model, people, details
-        self.views = PanoramaViews(view_width)
+        self.rooms, self.views = rooms, PanoramaViews(view_width)
         self.pad = self.views.width // 20
         self.smoothing = float(np.clip(smoothing, 0.0, 0.95))
         self.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
@@ -175,6 +181,8 @@ class DepthEstimator:
 
     def reset(self) -> None:
         self.range = self.prev_depth = self.prev_gray = None
+        self.room = None if self.rooms else False  # None = noch nicht entschieden
+        self.fit = self.ceiling = None
         if self.people:
             self.people.reset()
 
@@ -187,14 +195,14 @@ class DepthEstimator:
         depths = [np.asarray(self.model(view), np.float32) for view in self.views.split(small)]
         if not all(np.isfinite(depth).all() for depth in depths):
             raise RuntimeError("Das Tiefenmodell lieferte ungueltige Werte (NaN).")
-        depth = self.views.merge(depths)
-
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         if self.prev_gray is not None and self._is_cut(gray):
             self.reset()
-        depth, lamps = self._normalize(depth), []
+        depth, lamps = self._room(frame, small, depths), []
+        if depth is None:
+            depth = self._normalize(self.views.merge(depths))
         if self.details:
-            depth, lamps = add_thin_objects(self.model, frame, depth)
+            depth, lamps = add_thin_objects(self.model, frame, depth, bool(self.room))
         motion = trust = None
         if self.smoothing > 0 and self.prev_depth is not None:
             depth, motion, trust = self._smooth(depth, gray)
@@ -202,7 +210,37 @@ class DepthEstimator:
         zone = cover = value = fade = None
         if self.people:
             depth, value, cover, zone, fade = self.people(frame, depth, motion, trust)
-        return Depth(depth, motion, trust, zone, Front(cover, value, fade, lamps))
+        return Depth(depth, motion, trust, zone, Front(cover, value, fade, lamps), bool(self.room))
+
+    def _room(self, frame, small, depths):
+        """Geeichte Tiefe fuer Innenraeume, None im Freien. Entschieden wird je Szene nur einmal."""
+        if self.room is False:
+            return None
+        views, n = self.views, self.views.COUNT
+        layers = views.layers(depths)
+        fit = room.calibrate(views, layers, *views._match(layers))
+        if self.room is None:
+            # Im Freien ist das Fernste der Himmel, es gibt also keinen Versatz
+            self.room = fit is not None and float(np.mean(fit[n:])) > 0.06
+            if not self.room:
+                return None
+        if fit is not None:
+            self.fit = fit if self.fit is None else 0.8 * self.fit + 0.2 * fit
+        gain, offset = self.fit[:n], self.fit[n:]
+        raw = sum(layer * g * w for layer, g, w in zip(layers, gain, views.weights)).astype(np.float32)
+        shift = sum(o * cos * w for o, cos, w in zip(offset, views.cosines, views.weights))[None].astype(np.float32)
+        near = np.maximum(raw + shift * (1 - 0.85 * room.outside(small, raw, shift)), 0.02)
+        ceiling = room.find_ceiling(near)
+        if ceiling and self.ceiling:
+            ceiling = 0.8 * self.ceiling + 0.2 * ceiling
+        self.ceiling = ceiling or self.ceiling
+        near = room.flatten(near, self.ceiling)
+        if not self.details:
+            return room.extend_down(near)
+        if frame.dtype == np.uint16:
+            frame = (frame >> 8).astype(np.uint8)
+        near = room.flatten(room.look_through_glass(self.model, frame, near), self.ceiling)
+        return room.look_down(self.model, frame, near)
 
     def _is_cut(self, gray: np.ndarray) -> bool:
         """Szenenschnitt? Dann darf nicht mit dem alten Bild gemischt werden."""

@@ -259,3 +259,29 @@ def test_output_name_and_bad_input(tmp_path):
     assert convert_3d.output_path(source, 7680, 3840, False).name == "a_3D_TB_8K_2.mp4"
     with pytest.raises(ConvertError, match="Insta360 Studio"):
         convert_3d.check_input(tmp_path / "x.insv")
+
+
+def _box_room(views, gains=(1, 1.2, 0.9, 1.1, 1, 0.8), missing=0.2):
+    """KI-Ausgabe fuer ein Zimmer: Waende bei Naehe 0.6, Decke 1.3-mal so nah wie der Boden."""
+    lat = views.latitude
+    near = np.maximum(0.6, np.where(lat < 0, np.tan(-lat), 1.3 * np.tan(lat)))
+    return [((near / np.cos(views.side) - missing) * g * 5).astype(np.float32) for g in gains]
+
+
+def test_room_is_calibrated_by_its_floor():
+    from vr3d import room
+
+    views = PanoramaViews(350)
+    layers = views.layers(_box_room(views))
+    fit = room.calibrate(views, layers, *views._match(layers))
+    n = views.COUNT
+    near = sum((a * g + o * c) * w for a, g, o, c, w
+               in zip(layers, fit[:n], fit[n:], views.cosines, views.weights)).astype(np.float32)
+    assert fit[n:].mean() > 0.1
+    horizon = near[views.height // 2 - 5]
+    assert np.all(np.abs(horizon - 0.6) < 0.05)
+    assert abs(room.find_ceiling(near) - 1.3) < 0.08
+    flat = room.extend_down(room.flatten(near, 1.3))
+    for degrees in (40, 60, 75):
+        row = int((90 + degrees) / 180 * views.height)
+        assert np.allclose(flat[row], math.tan(-room.latitudes(views.height)[row, 0]), rtol=0.05)

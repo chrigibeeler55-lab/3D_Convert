@@ -28,6 +28,14 @@ def pole_fade(height: int, start_deg: float, end_deg: float) -> np.ndarray:
     return (t * t * (3 - 2 * t)).astype(np.float32)[:, None]
 
 
+def natural_fade(height: int) -> np.ndarray:
+    """Verlauf zu den Polen wie beim stereoskopischen 360-Grad-Rendern aus einem 3D-Modell."""
+    latitude = (0.5 - (np.arange(height) + 0.5) / height) * math.pi
+    return np.sqrt(1 - np.sin(latitude) ** 8).astype(np.float32)[:, None]
+
+
+ROOM_EYE_HEIGHT, ROOM_MAX_DEGREES = 1.6, 6.0  # gemessen an einem echten 3D-Rendering
+
 TAPS, PHASES = 8, 1024
 
 
@@ -92,11 +100,15 @@ class StereoRenderer:
                  sharpness=0.0, max_degrees=90.0):
         self.width, self.height = width, height
         self.unit = factor * shift_px(width, ipd_mm, eye_height)
+        self.room_unit = factor * shift_px(width, ipd_mm, ROOM_EYE_HEIGHT)
+        self.room = False
         self.state = self.trust_off = self.alpha = None
         self.backdrop = Backdrop()
         self.fade = pole_fade(height, fade_start, fade_end)
         self.sharpness = sharpness
         self.max_shift = max_degrees / 2 / 360 * width
+        self.room_limit = ROOM_MAX_DEGREES / 2 / 360 * width
+        self.room_fade = natural_fade(height)
 
     def _parallax(self, near: np.ndarray) -> np.ndarray:
         """Naehe -> Verschiebung in Pixeln.
@@ -106,9 +118,10 @@ class StereoRenderer:
         """
         latitude = (0.5 - (np.arange(near.shape[0]) + 0.5) / near.shape[0]) * math.pi
         cos = np.maximum(np.cos(latitude), 0.05)[:, None]
-        visible = near * self.unit * cos  # so gross sieht das Auge die Verschiebung
-        knee = 0.7 * self.max_shift       # erst darueber weich begrenzen (Augenkomfort)
-        rest = self.max_shift - knee
+        unit, limit = (self.room_unit, self.room_limit) if self.room else (self.unit, self.max_shift)
+        visible = near * unit * cos  # so gross sieht das Auge die Verschiebung
+        knee = 0.7 * limit       # erst darueber weich begrenzen (Augenkomfort)
+        rest = limit - knee
         limited = knee + rest * np.tanh((visible - knee) / rest)
         return (np.where(visible > knee, limited, visible) / cos).astype(np.float32)
 
@@ -177,10 +190,11 @@ class StereoRenderer:
         self.state = cv2.medianBlur(self.state, 3)  # einzelne Ausreisser-Pixel entfernen
         # Vordergrund minimal erweitern: Mischfarben am Rand wandern mit dem Objekt.
         shift = cv2.dilate(self.state, np.ones((5, 5), np.uint8))
-        return shift[:, pad:-pad] * self.fade
+        return shift[:, pad:-pad] * (self.room_fade if self.room else self.fade)
 
     def render(self, frame: np.ndarray, depth: Depth) -> np.ndarray:
         """Liefert das fertige Top-Bottom-Bild: linkes Auge oben, rechtes unten."""
+        self.room = depth.room
         shift = np.ascontiguousarray(self.refine(depth, frame), dtype=np.float32)
         frame = calm_motion(frame, depth)
         frame = sharpen(frame, self.sharpness, _moving(depth, frame.shape))
@@ -192,7 +206,7 @@ class StereoRenderer:
                 _render_eye(frame, shift, eye, mirrored, limit)
             return out
         alpha, front_shift, gap = cut_out(depth.front, frame, self._parallax, lambda new: self._steady(new, depth))
-        front_shift *= self.fade
+        front_shift *= self.room_fade if self.room else self.fade
         background, objects = self.backdrop(frame, gap, depth.motion), pure_colors(frame, alpha)
         for eye, mirrored in eyes:
             _render_eye(background, shift, eye, mirrored, limit)

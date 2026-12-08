@@ -18,6 +18,7 @@ POLE_FADE_START = 60.0    # Ab diesem Blickwinkel (Grad hoch/runter) laesst 3D n
 POLE_FADE_END = 85.0      # ... und ist hier komplett aus
 
 # --- KI-Tiefe ---
+ROOM_GEOMETRY = True      # Innenraeume am Boden eichen, Glastueren durchschauen; False = wie frueher
 THIN_OBJECTS_IMAGE = True  # Lampenstangen, Kabel usw. in Bildern einzeln nachrechnen
 THIN_OBJECTS_VIDEO = False # dasselbe fuer Videos: rund viermal so lange Rechenzeit
 REFINE_PEOPLE = True      # Personen einzeln nachrechnen (Koepfe, Haare)
@@ -152,7 +153,7 @@ def make_estimator(model, detail: int, smoothing: float, thin_objects: bool):
             people = People(load_detector(), model)
         except Exception as error:  # z. B. kein Internet beim ersten Start
             print(f"Hinweis: Personen werden nicht extra berechnet ({error})", flush=True)
-    return DepthEstimator(model, detail, smoothing, people, thin_objects)
+    return DepthEstimator(model, detail, smoothing, people, thin_objects, ROOM_GEOMETRY)
 
 
 def make_renderer(width: int, height: int):
