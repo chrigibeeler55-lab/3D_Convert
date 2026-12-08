@@ -30,12 +30,12 @@ class App:
             self.drop_works = False  # Fenster funktioniert dann per Klick
             self.root = tk.Tk()
         self.root.title("3D_Convert")
-        self.root.geometry("600x420")
-        self.root.minsize(480, 360)
-        self.jobs: queue.Queue = queue.Queue()    # (Datei, Testsekunden, Codec)
+        self.root.geometry("760x440")
+        self.root.minsize(740, 380)
+        self.jobs: queue.Queue = queue.Queue()    # (Datei, Testsekunden, Codec, bearbeiten)
         self.events: queue.Queue = queue.Queue()  # Meldungen des Arbeitsthreads
         self.cancel = threading.Event()
-        self.busy = False
+        self.busy, self.editor = False, None
 
         action = "360°-Videos oder -Bilder hierher ziehen\noder klicken" if self.drop_works else "Klicken und 360°-Videos\noder -Bilder auswählen"
         self.area = tk.Label(self.root, text=action, font=("", 17), bg="#1f3a5f", fg="white",
@@ -52,6 +52,8 @@ class App:
         row.pack(fill="x", padx=14)
         self.test = tk.BooleanVar()
         ttk.Checkbutton(row, text="Nur 5 Sekunden testen", variable=self.test).pack(side="left")
+        self.edit = tk.BooleanVar()
+        ttk.Checkbutton(row, text="Tiefe vorher bearbeiten", variable=self.edit).pack(side="left", padx=(14, 0))
         self.codec = tk.StringVar(value=codec)
         for value, label in (("h264", "H.264"), ("h265", "H.265"), ("pico", "Pico G3")):
             ttk.Radiobutton(row, text=label, value=value, variable=self.codec).pack(side="left", padx=(14, 0))
@@ -73,13 +75,13 @@ class App:
         seconds = 5 if self.test.get() else None
         for name in files:
             self.write(f"Hinzugefügt: {Path(name).name}")
-            self.jobs.put((Path(name), seconds, self.codec.get()))
+            self.jobs.put((Path(name), seconds, self.codec.get(), self.edit.get()))
 
     def work(self) -> None:
         """Arbeitet die Warteschlange ab. Greift nie direkt auf das Fenster zu."""
         model = None
         while True:
-            source, seconds, codec = self.jobs.get()
+            source, seconds, codec, edit = self.jobs.get()
             self.cancel.clear()
             self.events.put(("start", source.name))
             convert_3d.keep_awake(True)
@@ -88,6 +90,7 @@ class App:
                 model = model or convert_3d.load_depth_model()
                 target = convert_3d.convert(
                     source, model, codec=codec, test_seconds=seconds, cancel=self.cancel,
+                    edit=self.open_editor if edit else None,
                     on_progress=lambda *values: self.events.put(("progress", values)))
                 self.events.put(("end", f"Fertig: {target}"))
             except convert_3d.Cancelled:
@@ -96,6 +99,26 @@ class App:
                 self.events.put(("end", f"FEHLER bei {source.name}: {error}"))
             finally:
                 convert_3d.keep_awake(False)
+
+    def open_editor(self, image, near, title, start=None, duration=0.0):
+        """Vom Arbeitsthread gerufen: Editor im Fenster oeffnen lassen und auf das Ergebnis warten."""
+        answer: queue.Queue = queue.Queue()
+        self.events.put(("edit", (image, near, title, start, duration, answer)))
+        return answer.get()
+
+    def show_editor(self, image, near, title, start, duration, answer) -> None:
+        from editor import DepthEditor
+
+        self.status["text"] = "Tiefe bearbeiten, dann im Editor auf \"3D rechnen\" klicken"
+
+        def done(result, following):
+            self.editor = None
+            answer.put((result, following))
+        try:
+            self.editor = DepthEditor(image, near, title, done, self.root, start, duration)
+        except Exception as error:
+            self.write(f"Der Editor konnte nicht geoeffnet werden: {error}")
+            answer.put((None, None))
 
     def poll(self) -> None:
         while True:
@@ -108,6 +131,8 @@ class App:
                 self.stop_button["state"] = "normal"
                 self.bar["value"] = 0
                 self.status["text"] = f"{value}: wird vorbereitet ..."
+            elif kind == "edit":
+                self.show_editor(*value)
             elif kind == "progress":
                 done, total, rest = value
                 self.bar["value"] = done / total
@@ -132,6 +157,8 @@ class App:
         while not self.jobs.empty():
             self.jobs.get_nowait()
         self.cancel.set()
+        if self.editor:
+            self.editor._close(None)
         self.status["text"] = "Wird abgebrochen ..."
 
     def close(self) -> None:

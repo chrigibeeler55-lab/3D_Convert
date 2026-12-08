@@ -1,0 +1,345 @@
+"""Tiefen-Editor: Tiefenkarte vor dem Rechnen mit Stift und Pipette korrigieren."""
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+
+import cv2
+import numpy as np
+
+from vr3d.paint import DepthPaint, colorize, to_meters
+
+HELP = ("Linke Maustaste: malen   |   Rechte Maustaste ziehen: verschieben   |   Mausrad: Zoom   |   "
+        "Strg+Mausrad oder + / −: Stiftgrösse   |   Alt+Klick: Pipette   |   Strg+Z: Rückgängig")
+
+
+def photo(bgr: np.ndarray) -> tk.PhotoImage:
+    h, w = bgr.shape[:2]
+    return tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).tobytes(), format="PPM")
+
+
+class DepthEditor:
+    """Arbeitet in einem vorhandenen Fenster (parent) oder oeffnet ein eigenes.
+
+    done(near, next) wird am Ende genau einmal aufgerufen; near None heisst abgebrochen.
+    duration: Laenge des Videos. Dann laesst sich eine weitere Stelle (next, in Sekunden) bearbeiten.
+    """
+
+    def __init__(self, image: np.ndarray, near: np.ndarray, title: str, done, parent=None, start=None,
+                 duration: float = 0.0):
+        self.paint, self.done, self.finished = DepthPaint(image, near, start), done, False
+        self.window = tk.Toplevel(parent) if parent else tk.Tk()
+        self.window.title(f"Tiefe bearbeiten: {title}")
+        self.window.geometry("1280x800")
+        self.window.minsize(900, 560)
+        self.scale, self.center = None, [near.shape[1] / 2, near.shape[0] / 2]  # Bildschirm- je Bildpixel
+        self.last = self.grab = self.mouse = self.picture = self.pending = None
+        self.wiggle = self.limits = None
+        self.target = 0.4
+        self.duration = duration
+        self._controls()
+        self.canvas = tk.Canvas(self.window, bg="#202020", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.item = self.canvas.create_image(0, 0, anchor="nw")
+        self.ring = self.canvas.create_oval(0, 0, 0, 0, outline="white", width=2)
+        self.status = ttk.Label(self.window, text=HELP)
+        self.status.pack(fill="x", padx=8, pady=3)
+        self._bindings()
+
+    # --- Aufbau --------------------------------------------------------------------
+
+    def _controls(self) -> None:
+        bar = ttk.Frame(self.window)
+        bar.pack(fill="x", padx=8, pady=(8, 2))
+        self.tool = tk.StringVar(value="naeher")
+        for value, text in (("naeher", "+ Näher"), ("weiter", "− Weiter"), ("pipette", "Pipette"),
+                            ("farbe", "Mit Pipetten-Tiefe malen"), ("original", "Radierer")):
+            ttk.Radiobutton(bar, text=text, value=value, variable=self.tool, style="Toolbutton").pack(side="left", padx=2)
+        self.swatch = tk.Label(bar, text="", width=9, relief="solid", bd=1)
+        self.swatch.pack(side="left", padx=8)
+        ttk.Button(bar, text="3D rechnen", command=self.finish).pack(side="right", padx=2)
+        if self.duration:
+            ttk.Button(bar, text="Weitere Stelle ...", command=self.another).pack(side="right", padx=2)
+        ttk.Button(bar, text="Abbrechen", command=self.cancel).pack(side="right", padx=2)
+        ttk.Button(bar, text="Wiederholen", command=self.redo).pack(side="right", padx=2)
+        ttk.Button(bar, text="Rückgängig", command=self.undo).pack(side="right", padx=2)
+
+        self.preview = ttk.Button(bar, text="3D-Vorschau", command=self.toggle_preview)
+        self.preview.pack(side="right", padx=(2, 14))
+        ttk.Button(bar, text="Ganzes Bild", command=self.fit).pack(side="right", padx=2)
+
+        bar = ttk.Frame(self.window)
+        bar.pack(fill="x", padx=8, pady=(2, 6))
+        self.size, self.strength, self.mix = tk.DoubleVar(value=40), tk.DoubleVar(value=20), tk.DoubleVar(value=60)
+        self.tolerance, self.only_color = tk.DoubleVar(value=25), tk.BooleanVar(value=False)
+        ttk.Label(bar, text="Stift").pack(side="left")
+        # Regler mit feiner Abstufung bei kleinen Stiften, dazu die genaue Zahl
+        self.slider = ttk.Scale(bar, from_=0, to=1, length=110, command=lambda v: self.set_size(400 ** float(v)))
+        self.slider.pack(side="left", padx=4)
+        self.pixels = tk.StringVar()
+        box = ttk.Spinbox(bar, from_=1, to=400, width=4, textvariable=self.pixels,
+                          command=lambda: self.set_size(self.pixels.get()))
+        box.pack(side="left")
+        box.bind("<Return>", lambda _: (self.set_size(self.pixels.get()), self.canvas.focus_set()))
+        box.bind("<FocusOut>", lambda _: self.set_size(self.pixels.get()))
+        ttk.Label(bar, text="Pixel").pack(side="left", padx=(2, 10))
+        ttk.Label(bar, text="Stärke").pack(side="left")
+        ttk.Scale(bar, from_=2, to=100, variable=self.strength, length=90).pack(side="left", padx=(4, 10))
+        ttk.Checkbutton(bar, text="Nur gleiche Farbe", variable=self.only_color).pack(side="left")
+        ttk.Scale(bar, from_=8, to=70, variable=self.tolerance, length=90).pack(side="left", padx=(4, 12))
+        ttk.Label(bar, text="Bild").pack(side="left")
+        ttk.Scale(bar, from_=0, to=100, variable=self.mix, length=150, command=lambda _: self.draw()).pack(side="left", padx=4)
+        ttk.Label(bar, text="Tiefe (rot = nah)").pack(side="left")
+        self.stretch = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Farben anpassen", variable=self.stretch,
+                        command=self.draw).pack(side="left", padx=8)
+
+    def _bindings(self) -> None:
+        canvas, window = self.canvas, self.window
+        canvas.bind("<Configure>", lambda _: self.fit() if self.scale is None else self.draw())
+        canvas.bind("<Button-1>", self.press)
+        canvas.bind("<B1-Motion>", self.drag)
+        canvas.bind("<ButtonRelease-1>", self.release)
+        for button in (2, 3):
+            canvas.bind(f"<Button-{button}>", lambda e: setattr(self, "grab", (e.x, e.y, *self.center)))
+            canvas.bind(f"<B{button}-Motion>", self.move)
+        canvas.bind("<Motion>", self.hover)
+        canvas.bind("<MouseWheel>", lambda e: self.wheel(e, 1 if e.delta > 0 else -1))
+        canvas.bind("<Button-4>", lambda e: self.wheel(e, 1))   # Linux
+        canvas.bind("<Button-5>", lambda e: self.wheel(e, -1))
+        for key in ("<Control-z>", "<Control-Z>"):
+            window.bind(key, lambda _: self.undo())
+        for key in ("<Control-y>", "<Control-Y>"):
+            window.bind(key, lambda _: self.redo())
+        for key, tool in (("1", "naeher"), ("2", "weiter"), ("3", "pipette"), ("4", "farbe"), ("5", "original")):
+            canvas.bind(key, lambda _, tool=tool: self.tool.set(tool))
+        window.protocol("WM_DELETE_WINDOW", self.cancel)
+        self._show_target()
+        self.set_size(40)
+        for key, step in (("+", 1), ("-", -1)):
+            canvas.bind(key, lambda _, step=step: self.set_size(self.size.get() + step))
+        canvas.bind("<Enter>", lambda _: canvas.focus_set())
+
+    # --- Ansicht -------------------------------------------------------------------
+
+    def fit(self) -> None:
+        h, w = self.paint.near.shape
+        self.scale = max(1, self.canvas.winfo_width()) / w
+        self.center = [w / 2, h / 2]
+        self.draw()
+
+    def to_image(self, x: float, y: float) -> tuple[float, float]:
+        return (self.center[0] + (x - self.canvas.winfo_width() / 2) / self.scale,
+                self.center[1] + (y - self.canvas.winfo_height() / 2) / self.scale)
+
+    def visible(self, image: np.ndarray, width: int, height: int) -> np.ndarray:
+        """Sichtbarer Ausschnitt; waagrecht laeuft das 360-Grad-Bild endlos weiter."""
+        h, w = image.shape[:2]
+        x0, y0 = self.to_image(0, 0)
+        if self.scale < 1:  # verkleinert: nur benoetigte Pixel abtasten, das bleibt fluessig
+            cols = (x0 + (np.arange(width) + 0.5) / self.scale).astype(int) % w
+            rows = (y0 + (np.arange(height) + 0.5) / self.scale).astype(int)
+            part = image[np.clip(rows, 0, h - 1)][:, cols]
+        else:
+            left, top = int(np.floor(x0)), int(np.floor(y0))
+            cols = np.arange(left, left + int(width / self.scale) + 3) % w
+            rows = np.arange(top, top + int(height / self.scale) + 3)
+            move = np.array([[self.scale, 0, (left - x0) * self.scale], [0, self.scale, (top - y0) * self.scale]])
+            part = cv2.warpAffine(image[np.clip(rows, 0, h - 1)][:, cols], move, (width, height), flags=cv2.INTER_NEAREST)
+            rows = (y0 + (np.arange(height) + 0.5) / self.scale).astype(int)
+        part = part.copy()
+        part[(rows < 0) | (rows >= h)] = 0
+        return part
+
+    def draw(self) -> None:
+        """Zeichnen auf den naechsten freien Moment legen, damit schnelle Striche nicht stocken."""
+        if self.pending is None and self.scale is not None:
+            self.pending = self.window.after_idle(self._draw)
+
+    def _draw(self, frame=None) -> None:
+        self.pending = None
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if width < 8 or height < 8:
+            return
+        if frame is None:
+            mix = self.mix.get() / 100
+            near = self.visible(self.paint.near, width, height)
+            limits = np.percentile(near[::7, ::7], (1, 99)) if self.stretch.get() and self.last is None else self.limits
+            self.limits = limits if self.stretch.get() else None
+            frame = cv2.addWeighted(self.visible(self.paint.image, width, height), 1 - mix,
+                                    colorize(near, self.limits), mix, 0)
+        self.picture = photo(frame)
+        self.canvas.itemconfigure(self.item, image=self.picture)
+        self._draw_ring()
+
+    def _draw_ring(self) -> None:
+        if self.mouse is None:
+            return
+        radius = self.size.get() / 2 * self.scale if self.tool.get() != "pipette" else 4
+        radius = max(radius, 2)
+        x, y = self.mouse
+        self.canvas.coords(self.ring, x - radius, y - radius, x + radius, y + radius)
+
+    def set_size(self, value) -> None:
+        """Stiftgroesse in Bildpixeln, ab genau 1."""
+        try:
+            size = int(np.clip(round(float(str(value).replace(",", "."))), 1, 400))
+        except (ValueError, OverflowError):
+            size = round(self.size.get())
+        self.size.set(size)
+        self.pixels.set(str(size))
+        position = np.log(size) / np.log(400)
+        if round(400 ** float(self.slider.get())) != size:
+            self.slider.set(position)
+        if self.scale is not None:
+            self._draw_ring()
+
+    # --- Maus ----------------------------------------------------------------------
+
+    def hover(self, event) -> None:
+        self.mouse = (event.x, event.y)
+        self._draw_ring()
+        x, y = self.to_image(event.x, event.y)
+        if 0 <= y < self.paint.near.shape[0]:
+            self.status["text"] = f"Hier: {self._text(self.paint.pick(x, y))}      {HELP}"
+
+    @staticmethod
+    def _text(near: float) -> str:
+        meters = to_meters(near)
+        return "sehr weit" if meters > 100 else f"{meters:.1f} m"
+
+    def press(self, event) -> None:
+        self.stop_preview()
+        x, y = self.to_image(event.x, event.y)
+        if self.tool.get() == "pipette" or event.state & 0x20000:  # Alt-Taste unter Windows
+            self.pick(x, y)
+            return
+        self.paint.begin(x, y)
+        self.last = (x, y)
+        self.dab(x, y)
+        self.draw()
+
+    def pick(self, x: float, y: float) -> None:
+        self.target = self.paint.pick(x, y)
+        self._show_target()
+        self.tool.set("farbe")
+
+    def _show_target(self) -> None:
+        color = colorize(np.full((1, 1), self.target, np.float32))[0, 0]
+        self.swatch.configure(text=self._text(self.target), bg="#%02x%02x%02x" % tuple(int(c) for c in color[::-1]),
+                              fg="black" if color.astype(int).sum() > 330 else "white")
+
+    def dab(self, x: float, y: float) -> None:
+        tool = self.tool.get()
+        strength = self.strength.get() / 100 if tool in ("naeher", "weiter") else 1.0
+        self.paint.dab(x, y, self.size.get() / 2, tool, strength, self.target,
+                       round(self.tolerance.get()) if self.only_color.get() else 0)
+
+    def drag(self, event) -> None:
+        if self.last is None:
+            return
+        self.mouse = (event.x, event.y)
+        x, y = self.to_image(event.x, event.y)
+        distance = np.hypot(x - self.last[0], y - self.last[1])
+        steps = max(1, int(np.ceil(distance / max(1.0, self.size.get() / 6))))
+        for n in range(1, steps + 1):
+            self.dab(self.last[0] + (x - self.last[0]) * n / steps, self.last[1] + (y - self.last[1]) * n / steps)
+        self.last = (x, y)
+        self.draw()
+
+    def release(self, _event) -> None:
+        if self.last is not None:
+            self.paint.end()
+            self.last = None
+
+    def move(self, event) -> None:
+        if self.grab:
+            x, y, cx, cy = self.grab
+            self.center = [cx - (event.x - x) / self.scale, cy - (event.y - y) / self.scale]
+            self._limit()
+            self.draw()
+
+    def wheel(self, event, direction: int) -> None:
+        if event.state & 0x4:  # Strg: Stiftgroesse
+            size = self.size.get()
+            self.set_size(size + direction if size < 8 else size * 1.15 ** direction)
+            return
+        x, y = self.to_image(event.x, event.y)
+        smallest = self.canvas.winfo_width() / self.paint.near.shape[1]
+        self.scale = float(np.clip(self.scale * 1.25 ** direction, smallest, 40))
+        self.center = [x - (event.x - self.canvas.winfo_width() / 2) / self.scale,
+                       y - (event.y - self.canvas.winfo_height() / 2) / self.scale]
+        self._limit()
+        self.draw()
+
+    def _limit(self) -> None:
+        h, w = self.paint.near.shape
+        self.center = [self.center[0] % w, float(np.clip(self.center[1], 0, h))]
+
+    def undo(self) -> None:
+        if self.last is None and self.paint.undo():
+            self.draw()
+
+    def redo(self) -> None:
+        if self.last is None and self.paint.redo():
+            self.draw()
+
+    # --- 3D-Vorschau: linkes und rechtes Auge im Wechsel -------------------------------
+
+    def toggle_preview(self) -> None:
+        if self.wiggle:
+            self.stop_preview()
+            self.draw()
+            return
+        from vr3d.still import quick_eye
+
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        left = self.visible(self.paint.image, width, height)
+        y = self.to_image(0, 0)[1] + (np.arange(height) + 0.5) / self.scale
+        right = quick_eye(left, self.visible(self.paint.near, width, height), y, self.paint.near.shape, self.scale)
+        self.preview["text"] = "Vorschau beenden"
+        self.wiggle = [left, right]
+        self._next_eye(0)
+
+    def _next_eye(self, side: int) -> None:
+        if self.wiggle and not self.finished:
+            self._draw(self.wiggle[side])
+            self.timer = self.window.after(280, self._next_eye, 1 - side)
+
+    def stop_preview(self) -> None:
+        if self.wiggle:
+            self.wiggle = None
+            self.window.after_cancel(self.timer)
+            self.preview["text"] = "3D-Vorschau"
+
+    # --- Ende ----------------------------------------------------------------------
+
+    def finish(self) -> None:
+        self._close(self.paint.near)
+
+    def another(self) -> None:
+        """Video: diese Korrektur behalten und bei einer anderen Sekunde weitermachen."""
+        seconds = simpledialog.askfloat("Weitere Stelle", f"Bei welcher Sekunde? (0 bis {self.duration:.0f})",
+                                        parent=self.window, minvalue=0, maxvalue=max(0.0, self.duration - 0.1))
+        if seconds is not None:
+            self._close(self.paint.near, round(seconds, 2))
+
+    def cancel(self) -> None:
+        if not self.paint.touched or messagebox.askyesno(
+                "Tiefe bearbeiten", "Änderungen verwerfen und abbrechen?", parent=self.window):
+            self._close(None)
+
+    def _close(self, result, following=None) -> None:
+        if self.finished:
+            return
+        self.stop_preview()
+        self.finished = True
+        self.window.destroy()
+        self.done(result, following)
+
+
+def edit(image, near, title, start=None, duration=0.0):
+    """Oeffnet den Editor und wartet. Liefert (neue Karte oder None bei Abbruch, naechste Sekunde oder None)."""
+    result = []
+    DepthEditor(image, near, title, lambda *values: result.append(values), start=start, duration=duration).window.mainloop()
+    return result[0] if result else (None, None)

@@ -156,3 +156,13 @@ Manches verrät ein Foto nicht, z. B. ob eine Pflanze in der Vase steht oder wei
     [{"art": "pflanze", "meter": 8.9, "ecken": [[16.8, 49.3], [18.7, 49.3], [18.7, 53.9]]}]
 
 `art` ist `pflanze` oder `aeste` (braune Zweige), `ecken` sind Punkte in Prozent der Bildbreite und Bildhöhe.
+
+## Tiefe selbst bearbeiten (Editor)
+
+Im Fenster "Tiefe vorher bearbeiten" anhaken oder Dateien auf `3D_Convert_mit_Editor.bat` ziehen.
+Rot ist nah, blau ist weit. Mit **+ Näher** und **− Weiter** malen, mit der **Pipette** eine Tiefe aufnehmen und
+damit weitermalen. **Nur gleiche Farbe** malt z. B. nur auf dem Blatt und nicht auf der Wand dahinter.
+Die Korrektur wird neben der Datei gespeichert (`..._tiefe.npz`) und beim nächsten Mal wieder verwendet.
+
+Videos: Die Korrektur gilt ab der bearbeiteten Stelle, folgt der Bewegung im Bild und endet beim nächsten
+Schnitt. Mit **Weitere Stelle ...** lässt sich eine andere Sekunde bearbeiten.

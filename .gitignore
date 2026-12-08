@@ -6,3 +6,5 @@ __pycache__/
 *.mkv
 *.insv
 models/
+cache/
+*_tiefe*.npz

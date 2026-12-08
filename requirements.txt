@@ -5,5 +5,7 @@ transformers>=4.45
 opencv-contrib-python>=4.10   # NICHT zusaetzlich opencv-python installieren
 numpy>=1.26
 numba>=0.60
+onnxruntime-directml>=1.20; sys_platform == "win32"
+onnxruntime>=1.20; sys_platform != "win32"
 tqdm>=4.66
 tkinterdnd2>=0.4

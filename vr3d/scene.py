@@ -372,7 +372,7 @@ def refine(model, seen: dict, frame: np.ndarray, near: np.ndarray, ceiling: floa
         soft = near_leaves & ~ahead & (here > 0.8 * own) & (chance > 0.1) & (open_air[grid] > 0.45)  # unscharfe Reste der Pflanze
         result[grid] = np.where(ahead | clear[grid], here, _fill(here, ((hide > 0) | soft | ahead).astype(np.uint8)))
         alpha = np.where(ahead, 0, alpha).astype(np.float32)
-        patches.append(Patch(x, y, alpha, np.round(own * 100) / 100))
+        patches.append(Patch(x, y, alpha, np.round(own * 100) / 100, "pflanze"))
     for fix in fixes:
         if fix["art"] == "aeste":
             patches.append(_twigs(picture, fix))
@@ -492,7 +492,7 @@ def _twigs(frame, fix) -> Patch:
     extra = red - cv2.erode(cv2.GaussianBlur(red, (0, 0), 1), np.ones((15, 15), np.uint8))
     alpha = _step(red, 4, 8) * _step(extra, 3, 6) * _step(lab[..., 0], 22, 32) * area
     return Patch(int(x), int(y), alpha.astype(np.float32),
-                 np.full(alpha.shape, round(ROOM_EYE_HEIGHT / fix["meter"], 3), np.float32))
+                 np.full(alpha.shape, round(ROOM_EYE_HEIGHT / fix["meter"], 3), np.float32), "pflanze")
 
 
 def _only_own(leaves, box, pad, smallest) -> np.ndarray:

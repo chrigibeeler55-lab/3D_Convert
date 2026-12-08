@@ -1,0 +1,171 @@
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vr3d.paint import DepthPaint, load_edit, save_edit
+
+
+def make():
+    image = np.full((300, 600, 3), 200, np.uint8)
+    image[100:140, 280:320] = (40, 120, 40)  # ein Blatt
+    return DepthPaint(image, np.full((300, 600), 0.4, np.float32))
+
+
+def test_nearer_farther_and_no_buildup_within_stroke():
+    paint = make()
+    paint.begin(300, 50)
+    for _ in range(20):
+        paint.dab(300, 50, 10, "naeher", 0.5)
+    paint.end()
+    assert abs(paint.near[50, 300] - 0.605) < 0.001 and paint.near[50, 330] == np.float32(0.4)
+    paint.begin(100, 50)
+    paint.dab(100, 50, 10, "weiter", 1.0)
+    paint.end()
+    assert abs(paint.near[50, 100] - 0.2) < 0.001
+
+
+def test_pipette_color_stays_on_leaf():
+    paint = make()
+    paint.begin(300, 120)
+    paint.dab(300, 120, 45, "farbe", 1.0, target=0.9, same_color=25)
+    paint.end()
+    assert np.allclose(paint.near[102:138, 282:318], 0.9)
+    assert np.allclose(paint.near[80:98, 270:330], 0.4)
+    assert abs(paint.pick(300, 120) - 0.9) < 1e-6
+
+
+def test_undo_redo_eraser_across_seam():
+    paint = make()
+    paint.begin(598, 150)
+    paint.dab(598, 150, 12, "farbe", 1.0, target=1.0)
+    paint.end()
+    assert paint.near[150, 595] == 1 and paint.near[150, 5] == 1  # ueber die 360-Grad-Naht hinweg
+    assert paint.undo() and not paint.changed
+    assert paint.redo() and paint.changed and not paint.redo()
+    paint.begin(598, 150)
+    paint.dab(598, 150, 20, "original", 1.0)
+    paint.end()
+    assert np.allclose(paint.near, 0.4)
+
+
+def test_edges_of_image_do_not_crash():
+    paint = make()
+    for x, y in ((0, 0), (599, 299), (-5, -3), (610, 320)):
+        paint.begin(x, y)
+        paint.dab(x, y, 30, "naeher", 0.3, same_color=20)
+        paint.end()
+
+
+def test_edit_file_roundtrip(tmp_path):
+    paint = make()
+    paint.begin(300, 120)
+    paint.dab(300, 120, 5, "farbe", 1.0, target=0.9)
+    paint.end()
+    save_edit(tmp_path / "x.tiefe", paint.delta(), 3.5)
+    delta, seconds = load_edit(tmp_path / "x.tiefe")
+    assert seconds == 3.5 and np.allclose(delta, paint.delta(), atol=1e-3)
+
+
+def test_video_edit_follows_motion_and_ignores_passing_person():
+    from vr3d.depth import Depth
+    from vr3d.edits import MovingEdits
+    from vr3d.layers import Front
+
+    h, w = 100, 200
+    delta = np.zeros((h, w), np.float32)
+    delta[40:60, 90:110] = 0.5
+    edits = MovingEdits([(0.0, delta)], 30.0)
+
+    def frame(motion=None, person=None):
+        cover = np.zeros((h, w), np.float32)
+        if person:
+            cover[:, person[0]:person[1]] = 1
+        return Depth(np.full((h, w), 0.2, np.float32), motion, None, cover if person else None,
+                     Front(cover if person else None, np.full((h, w), 0.6, np.float32) if person else None))
+
+    first = frame()
+    edits(first)
+    assert abs(first.near[50, 100] - 0.7) < 1e-6
+    move = np.zeros((h, w, 2), np.float32)  # Person laeuft davor durch, Kamera steht still
+    move[:, 95:105] = (4, 0)
+    second = frame(move, (95, 105))
+    edits(second)
+    assert abs(second.near[50, 100] - 0.7) < 0.01 and abs(second.front.near[50, 100] - 0.6) < 1e-6
+    third = frame(np.full((h, w, 2), (-10.0, 0.0), np.float32))  # Kameraschwenk um 10 Pixel
+    edits(third)
+    assert abs(third.near[50, 115] - 0.7) < 0.01 and abs(third.near[50, 95] - 0.2) < 0.01
+    edits.cut()
+    fourth = frame()
+    edits(fourth)
+    assert np.allclose(fourth.near, 0.2)
+
+
+def test_editor_in_image_and_video_conversion(tmp_path, monkeypatch):
+    import subprocess
+
+    import convert_3d
+    from vr3d.image import read_image, write_image
+    from vr3d.video import find_tool
+
+    monkeypatch.setattr(convert_3d, "REFINE_PEOPLE", False)
+    monkeypatch.setattr(convert_3d, "ROOM_GEOMETRY", False)
+    monkeypatch.setattr(convert_3d, "THIN_OBJECTS_IMAGE", False)
+    monkeypatch.setattr(convert_3d, "IMAGE_DEPTH_DETAIL", 140)
+    monkeypatch.setattr(convert_3d, "DEPTH_DETAIL", 140)
+    monkeypatch.setattr(convert_3d, "CACHE", tmp_path / "cache")
+
+    def model(view):
+        return np.ones(view.shape[:2], np.float32)
+
+    calls = []
+
+    def editor(image, near, title, start=None, duration=0.0):
+        calls.append((title, start is not None))
+        assert image.shape[:2] == near.shape
+        result = (near if start is None else start).copy()
+        result[100:140, 200:260] += 0.5
+        return result, 0.2 if duration and len(calls) == 3 else None
+
+    picture = tmp_path / "bild.png"
+    noise = np.random.default_rng(0).integers(0, 255, (256, 512, 3), np.uint8)
+    write_image(picture, noise)
+    first = read_image(convert_3d.convert(picture, model, edit=editor))
+    again = read_image(convert_3d.convert(picture, model))  # ohne Editor: gespeicherte Korrektur gilt
+    assert np.array_equal(first, again) and (tmp_path / "bild.png_tiefe.npz").exists()
+    convert_3d.convert(picture, model, edit=editor)
+    assert calls[1][1]  # zweites Mal: Korrektur ist im Editor schon da
+
+    clip = tmp_path / "clip.mp4"
+    subprocess.run([find_tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=512x256:r=10:d=0.5",
+                    "-pix_fmt", "yuv420p", str(clip)], check=True)
+    assert convert_3d.convert(clip, model, edit=editor).exists()
+    assert len(calls) == 4 and (tmp_path / "clip.mp4_tiefe_0.2s.npz").exists()
+
+
+def test_small_pens_are_pixel_exact():
+    for size, pixels in ((1, 1), (2, 4), (3, 9)):
+        for x, y in ((300.1, 50.9), (300.5, 50.5), (299.99, 50.01)):
+            paint = make()
+            paint.begin(x, y)
+            paint.dab(x, y, size / 2, "farbe", 1.0, target=1.0)
+            paint.end()
+            count = int((paint.near == 1).sum())
+            assert (count == pixels) if size < 3 else 5 <= count <= pixels
+    paint = make()
+    paint.begin(300.7, 50.2)
+    paint.dab(300.7, 50.2, 0.5, "farbe", 1.0, target=1.0)
+    assert paint.near[50, 300] == 1
+
+
+def test_single_painted_pixel_survives_rendering():
+    from vr3d.still import render_pair
+
+    image = np.full((200, 400, 3), 220, np.uint8)
+    image[100, 200] = 0
+    near, painted = np.full((200, 400), 0.1, np.float32), np.zeros((200, 400), bool)
+    near[100, 200], painted[100, 200] = 4.0, True
+    right = render_pair(image, near, painted=painted)[200:]
+    dark = np.flatnonzero(right[100, :, 0] < 180)
+    assert len(dark) and dark.min() < 198  # der Pixel ist mitgewandert

@@ -23,6 +23,7 @@ class Patch:
     y: int
     alpha: np.ndarray
     near: np.ndarray
+    kind: str = "lampe"  # oder "pflanze"
 
 
 @dataclass

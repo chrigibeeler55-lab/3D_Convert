@@ -174,6 +174,7 @@ class DepthEstimator:
                  rooms: bool = True, segment=None):
         self.model, self.people, self.details = model, people, details
         self.inpaint, self.fixes = None, ()  # nur fuer Bilder: Bild-Ergaenzung und Benutzer-Hinweise
+        self.edits = None  # MovingEdits: Korrekturen aus dem Editor (Video)
         self.segment = segment  # erkennt Fenster, Pflanzen und Moebel (nur fuer Bilder)
         self.rooms, self.views = rooms, PanoramaViews(view_width)
         self.pad = self.views.width // 20
@@ -187,6 +188,8 @@ class DepthEstimator:
         self.fit = self.ceiling = self.seen = None
         if self.people:
             self.people.reset()
+        if self.edits:
+            self.edits.cut()
 
     def __call__(self, frame: np.ndarray) -> Depth:
         size = (self.views.width, self.views.height)
@@ -227,7 +230,10 @@ class DepthEstimator:
         zone = cover = value = fade = None
         if self.people:
             depth, value, cover, zone, fade = self.people(frame, depth, motion, trust)
-        return Depth(depth, motion, trust, zone, Front(cover, value, fade, lamps), bool(self.room))
+        result = Depth(depth, motion, trust, zone, Front(cover, value, fade, lamps), bool(self.room))
+        if self.edits:
+            self.edits(result)
+        return result
 
     def _understand(self, frame) -> bool:
         """Fenster, Pflanzen und Moebel erkennen. Geht das nicht (kein Internet), dann eben ohne."""

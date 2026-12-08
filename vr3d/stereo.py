@@ -295,14 +295,14 @@ def _snap_edges(img, shift, near, far, old, trust, threshold, window, brightness
     return out
 
 
-def _render_eye(img, shift, out, mirrored, limit, depth=None, stretch=True):
+def _render_eye(img, shift, out, mirrored, limit, depth=None, stretch=True, tear=1.0, small=5):
     """Berechnet ein Auge; depth nimmt auf Wunsch die sichtbare Naehe jedes Pixels auf."""
     _render_rows(img, shift, out, mirrored, limit, np.zeros((0, 0), np.float32) if depth is None else depth,
-                 stretch)
+                 stretch, tear, small)
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def _render_rows(img, shift, out, mirrored, limit, depth, stretching):
+def _render_rows(img, shift, out, mirrored, limit, depth, stretching, tear, small):
     """Verschiebt nahe Pixel (linkes Auge: nach rechts, rechtes: nach links).
 
     Jede Zeile ist ein geschlossener Ring, die 360-Grad-Naht ist also kein
@@ -313,7 +313,6 @@ def _render_rows(img, shift, out, mirrored, limit, depth, stretching):
       3. Farben aus dem Original holen (Lanczos mit 8 Pixeln, erhaelt feine Details).
     """
     height, width = shift.shape
-    tear = 1.0  # Tiefensprung in Pixeln, ab dem eine Flaeche als getrennt gilt
     for y in prange(height):
         s = np.empty(width, np.float32)
         biggest = 0.0
@@ -374,7 +373,7 @@ def _render_rows(img, shift, out, mirrored, limit, depth, stretching):
                 hole += 1
             # Den Hintergrund neben der Luecke leicht dehnen, bis er sie bedeckt. Das bleibt
             # (anders als kopierte Textur) auch bei bewegten Objekten ruhig.
-            wide = not stretching and hole >= 5  # breite Luecken ergaenzt danach das Bild-Modell
+            wide = not stretching and hole >= small  # breite Luecken ergaenzt danach das Bild-Modell
             wanted = 1 if wide else min(2 * hole + 4, 128)
             usable = 1
             while usable < wanted:
