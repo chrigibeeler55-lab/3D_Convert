@@ -422,7 +422,10 @@ class DepthEditor:
     # --- Ende ----------------------------------------------------------------------
 
     def finish(self) -> None:
-        if self.working:
+        if self.finished:
+            return
+        if self.working:  # laufende Reparatur noch abwarten
+            self.window.after(100, self.finish)
             return
         self._close(self.paint.near)
 
