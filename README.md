@@ -168,8 +168,10 @@ Manches verrät ein Foto nicht, z. B. ob eine Pflanze in der Vase steht oder wei
 ## Tiefe selbst bearbeiten (Editor)
 
 Im Programmfenster öffnet sich der Editor von selbst (ausser bei „Ohne Bearbeiten direkt berechnen“).
-**Reparieren (einkreisen):** Den Fehler mit gedrückter Maustaste umfahren, egal wie gross. Nur diese Stelle wird
-neu berechnet und an die Umgebung angepasst. Passt es nicht, zeigt **Andere Variante** weitere Lösungen
+**Reparieren (einkreisen):** Den Fehler mit gedrückter Maustaste umfahren, egal wie gross. Das Programm zerlegt den
+Kreis an den Farbkanten in Flächen und erkennt, was sie sind (Stuhl, Storen, Baum …). Geändert werden nur die falschen
+Flächen, genau bis zur Kante: Was über den Kreis hinausgeht, wird so fortgesetzt, wie es aussen richtig ist; ein Ding
+ganz im Kreis bekommt die Tiefe eines gleichen Dings daneben oder dessen, worauf es steht. Passt es nicht, zeigt **Andere Variante** weitere Lösungen
 (KI, Umgebung, Glatt). Alles ausserhalb des Kreises gilt als richtig und bleibt unverändert.
 
 Rot ist nah, blau ist weit. Mit **+ Näher** und **− Weiter** malen, mit der **Pipette** eine Tiefe aufnehmen und

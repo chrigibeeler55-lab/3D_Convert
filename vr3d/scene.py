@@ -42,6 +42,15 @@ class Segmenter:
             p = self.model((x.float() / 127.5 - 1).to(self.dtype)).logits.float().softmax(1)[0]
             return torch.stack([p[ids].sum(0) for ids in GROUPS.values()]).cpu().numpy()
 
+    def labels(self, bgr: np.ndarray) -> np.ndarray:
+        """Klasse (ADE20K-Nummer) je Pixel, z. B. 19 Stuhl, 86 Storen, 4 Baum."""
+        torch = self.torch
+        x = torch.from_numpy(bgr[:, :, ::-1].copy()).to(self.device).permute(2, 0, 1)[None]
+        with torch.inference_mode():
+            logits = self.model((x.float() / 127.5 - 1).to(self.dtype)).logits.float()
+            logits = torch.nn.functional.interpolate(logits, size=bgr.shape[:2], mode="bilinear", align_corners=False)
+            return logits.argmax(1)[0].to(torch.int16).cpu().numpy()
+
 
 def _to_panorama(center, up, fov, size, w):
     """Zeilen, Spalten und Kachelposition jedes Panorama-Pixels, das eine Kachel trifft."""

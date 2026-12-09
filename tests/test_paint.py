@@ -236,3 +236,31 @@ def test_repair_with_model_keeps_objects_inside_the_circle():
     value = np.where(mask, results[0][1], 0.5)
     middle = value[len(rows) // 2, len(cols) // 2]
     assert middle > 0.8 and abs(value[5, 5] - 0.5) < 0.02
+
+
+def test_repair_changes_only_the_wrong_object_and_stops_at_its_edges():
+    """Wie beim Storen: Die Stoffbahn ist ausserhalb des Kreises richtig und wird im Kreis fortgesetzt.
+    Die Baeume dahinter (weit weg) und ihre Farbkante bleiben unveraendert."""
+    from vr3d.repair import repair
+
+    h, w = 1000, 2000
+    image = np.full((h, w, 3), 60, np.uint8)            # dunkle Baeume
+    image[:, :, 1] = 90
+    image[300:520] = (215, 220, 225)                    # helle Stoffbahn quer durchs Bild
+    near = np.full((h, w), 0.05, np.float32)            # Baeume: weit weg
+    near[300:520] = 0.3
+    broken = near.copy()
+    broken[420:520, 950:1100] = 0.05                    # unterer Teil fehlt, wirkt wie Aussicht
+    angle = np.linspace(0, 2 * np.pi, 60)
+    circle = np.c_[1025 + 160 * np.cos(angle), 470 + 120 * np.sin(angle)]
+
+    def classes(view):                                  # Erkennung: Stoff = Decke (5), Rest = Baum (4)
+        return np.where(view.mean(axis=2) > 150, 5, 4).astype(np.int16)
+
+    rows, cols, mask, results = repair(image, broken, circle, classes=classes)
+    fixed = dict(results)["Umgebung"]
+    wanted = near[np.ix_(rows, cols)]
+    cloth = (wanted > 0.2) & mask
+    trees = cv2.erode(((wanted < 0.1) & mask).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # ohne Kantenpixel
+    assert np.abs(fixed[cloth] - 0.3).mean() < 0.02
+    assert np.abs(fixed[trees] - 0.05).max() < 0.01      # Baeume wie vorher (weniger als ein Pixel Versatz)

@@ -45,6 +45,7 @@ class DepthEditor:
         self.last = self.grab = self.mouse = self.picture = self.pending = None
         self.wiggle = self.limits = None
         self.lasso, self.working, self.model, self.offer = None, False, None, None
+        self.classes = None
         self.target = 0.4
         self.duration = duration
         self._controls()
@@ -331,7 +332,7 @@ class DepthEditor:
     def _start_repair(self, outline) -> None:
         """Rechnet in einem eigenen Thread, damit das Fenster bedienbar bleibt."""
         self.working, result, step = True, [], [None]
-        self.status["text"] = "Wird repariert ..." if self.model else "Wird repariert (beim ersten Mal wird die KI geladen) ..."
+        self.status["text"] = "Wird repariert ..." if self.model else "Wird repariert (beim ersten Mal werden die KI und die Raum-Erkennung geladen) ..."
         self.canvas.configure(cursor="watch")
 
         def work():
@@ -345,8 +346,19 @@ class DepthEditor:
                         self.model = FineDepth()
                     except Exception as error:  # z. B. kein Internet beim ersten Mal
                         print(f"Hinweis: Reparieren ohne KI ({error})", flush=True)
+                if self.classes is None:
+                    self.classes = False
+                    try:  # erkennt Stuhl, Storen, Baum ...; schon geladen, wenn der Raum vermessen wurde
+                        import torch
+
+                        from vr3d.scene import Segmenter
+
+                        self.classes = Segmenter("cuda" if torch.cuda.is_available() else "cpu").labels
+                    except Exception as error:
+                        print(f"Hinweis: Reparieren ohne Raum-Erkennung ({error})", flush=True)
                 result.append(repair(self.paint.image, self.paint.near, outline, self.model,
-                                     lambda done, total: step.__setitem__(0, (done + 1, total))))
+                                     lambda done, total: step.__setitem__(0, (done + 1, total)),
+                                     self.classes or None))
             except Exception as error:
                 result.append(error)
 
@@ -451,7 +463,7 @@ class DepthEditor:
         if self.finished:
             return
         self.stop_preview()
-        self.finished, self.model, self.offer = True, None, None
+        self.finished, self.model, self.offer, self.classes = True, None, None, None
         self.window.destroy()
         self.done(result, following)
 

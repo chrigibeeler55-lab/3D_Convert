@@ -20,7 +20,12 @@ from .still import crisp_edges
 
 WORK = 900          # Rechengroesse: groessere Kreise werden verkleinert geloest, Kanten danach in voller Groesse gesucht
 ZOOMS = (1.2, 2.2)  # Ansicht im Verhaeltnis zum Kreis
+CHANGE = 0.1  # ab diesem Unterschied (rund 10 %) gilt eine Flaeche als falsch
+SAME_COLOR = 6.0
+DEBUG: list = []  # nur fuer Tests: warum welche Flaeche geaendert wurde
+LOOK_ALIKE = 9.0  # groesster Farbabstand fuer "sieht gleich aus"  # Lab-Abstand, ab dem zwei Flaechen verschiedene Dinge sind
 MIN_RING, MIN_AGREE = 0.55, 0.4  # darunter wird eine Ansicht verworfen
+SQUARE = 640  # Bildgroesse fuer die Raum-Erkennung
 MAX_VIEW = 100.0    # groesste Ansicht fuer die KI in Grad
 
 
@@ -181,23 +186,188 @@ def _combine(views, cols, rows, shape):
     return np.exp(total / power), sure
 
 
-def _project(view, center, up, fov, cols, rows, shape, beyond=None):
+def _project(view, center, up, fov, cols, rows, shape, beyond=None, nearest=False):
+    view_h, view_w = view.shape[:2]
     h, w = shape
     lon = (cols + 0.5) / w * 2 * math.pi - math.pi - math.radians(center)
     tan = np.tan((0.5 - (rows + 0.5) / h) * math.pi)[:, None]
     cos, sin = math.cos(math.radians(up)), math.sin(math.radians(up))
     z = np.cos(lon)[None] * cos + tan * sin
     behind, z = z < 1e-3, np.maximum(z, 1e-3)
-    focal = WIDTH / 2 / math.tan(math.radians(fov) / 2)
-    x = np.sin(lon)[None] / z * focal + WIDTH / 2 - 0.5
-    y = -(tan * cos - np.cos(lon)[None] * sin) / z * focal + HEIGHT / 2 - 0.5
+    focal = view_w / 2 / math.tan(math.radians(fov) / 2)
+    x = np.sin(lon)[None] / z * focal + view_w / 2 - 0.5
+    y = -(tan * cos - np.cos(lon)[None] * sin) / z * focal + view_h / 2 - 0.5
     x, y = np.where(behind, -1e4, x).astype(np.float32), y.astype(np.float32)
+    if nearest:
+        return cv2.remap(view, x, y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=-1)
     if beyond is None:
         return cv2.remap(view, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return cv2.remap(view, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=beyond)
 
 
-def repair(image: np.ndarray, near: np.ndarray, outline, model=None, progress=None):
+def _areas(color: np.ndarray) -> np.ndarray:
+    """Zerlegt den Ausschnitt in Flaechen, die an Farbkanten enden (Stuhl, Storen, Wand ...)."""
+    h, w = color.shape[:2]
+    cut = cv2.ximgproc.segmentation.createGraphSegmentation(sigma=0.4, k=80, min_size=max(10, h * w // 8000))
+    return cut.processImage(color)
+
+
+def _neighbours(areas: np.ndarray):
+    """Paare benachbarter Flaechen mit der Laenge ihrer gemeinsamen Grenze."""
+    pairs = []
+    for a, b in ((areas[:, :-1], areas[:, 1:]), (areas[:-1], areas[1:])):
+        cut = a != b
+        pairs.append(np.stack([a[cut], b[cut]], axis=1))
+    pairs = np.concatenate(pairs)
+    pairs = np.sort(pairs, axis=1)
+    unique, length = np.unique(pairs, axis=0, return_counts=True)
+    return unique, length
+
+
+def _groups(areas, hole, lab):
+    """Welche Flaechen reichen ueber den Kreis hinaus (dort ist ihre Tiefe richtig)?
+
+    Kleine Flaechen gleicher Farbe (Blaetter, Holzmaserung) zaehlen zu ihrer Nachbarflaeche.
+    Liefert je Flaeche die Gruppe und ob die Gruppe ausserhalb des Kreises verankert ist.
+    """
+    count = areas.max() + 1
+    inside = np.bincount(areas[hole], minlength=count)
+    outside = np.bincount(areas[~hole], minlength=count)
+    anchored = outside >= np.maximum(25, 0.15 * (inside + outside))
+    colors = np.stack([np.bincount(areas.ravel(), weights=lab[..., c].ravel(), minlength=count)
+                       for c in range(3)], axis=1) / np.maximum(inside + outside, 1)[:, None]
+    group = np.arange(count)
+    pairs, length = _neighbours(areas)
+    size = inside + outside
+    close = np.linalg.norm(colors[pairs[:, 0]] - colors[pairs[:, 1]], axis=1) < SAME_COLOR
+    for _ in range(3):  # sehr aehnliche, kleine Nachbarn eines verankerten Teils gehoeren dazu (Holzmaserung)
+        for (a, b), n in zip(pairs[close], length[close]):
+            for one, two in ((a, b), (b, a)):
+                if anchored[group[one]] and not anchored[group[two]] and size[two] < 4 * n:
+                    group[group == group[two]] = group[one]
+    return group, anchored[group]
+
+
+FAR_KINDS = {1, 2, 4, 9, 16, 21, 25, 26, 29, 46, 48, 60, 68, 72, 94}  # Aussicht: Haus, Himmel, Baum, Berg ...
+GLASS = 8
+SURFACE_KINDS = {0, 3, 5, 6, 8, 11, 13, 28, 52}  # Wand, Boden, Decke, Scheibe: keine Gegenstaende
+
+
+def _kind_groups(areas, kinds, hole):
+    """Verbindet benachbarte Farbflaechen derselben Klasse zu einem Ding. Liefert Gruppe und Klasse je Flaeche."""
+    count = areas.max() + 1
+    valid = (kinds >= 0) & (kinds != GLASS)  # hinter einer Scheibe kann alles sein
+    vote = np.zeros((count, 151), np.int32)
+    np.add.at(vote, (areas[valid], kinds[valid]), 1)
+    # Nur eindeutige Flaechen bekommen eine Klasse (die Erkennung ist an Raendern grob)
+    kind = np.where(vote.max(1) > 0.6 * np.maximum(vote.sum(1), 1), vote.argmax(1), -1)
+    kind = np.where(vote.sum(1) > 0, kind, -1)
+    parent = np.arange(count)
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    pairs, _ = _neighbours(areas)
+    for a, b in pairs:
+        if kind[a] == kind[b] and kind[a] >= 0:
+            parent[root(a)] = root(b)
+    group = np.array([root(i) for i in range(count)])
+    inside = np.bincount(group[areas][hole], minlength=count)
+    outside = np.bincount(group[areas][~hole], minlength=count)
+    anchored = outside >= np.maximum(25, 0.15 * (inside + outside))
+    return group, anchored[group], kind
+
+
+def _features(lab: np.ndarray) -> np.ndarray:
+    grain = cv2.morphologyEx(lab[..., 0], cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    return np.dstack([lab, 0.6 * grain])
+
+
+def _like_source(areas, region, feature, source_look, far_look, sure=None) -> np.ndarray:
+    """Teile von region, deren Farbflaechen dem Vorbild aehnlicher sehen als jeder bekannten Aussicht."""
+    if far_look is None or not len(far_look):
+        return region
+    keep = np.zeros_like(region)
+    for a in np.unique(areas[region]):
+        part = region & (areas == a)
+        if sure is not None and sure[part].mean() > 0.85:  # die Erkennung ist sich hier sicher
+            keep |= part
+            continue
+        look = feature[part].mean(axis=0)
+        if np.linalg.norm(look - source_look) <= np.linalg.norm(far_look - look, axis=1).min() + 1.0:
+            keep |= part
+    return keep
+
+
+def _look_alike(labels, loose, hole, lab, near, kind=None):
+    """Tiefe der aehnlichsten richtigen Flaeche fuer jede lose Flaeche (0: keine passt sicher genug)."""
+    count = labels.max() + 1
+    feature = _features(lab)
+    size = np.bincount(labels.ravel(), minlength=count)
+    mean = np.stack([np.bincount(labels.ravel(), weights=feature[..., c].ravel(), minlength=count)
+                     for c in range(feature.shape[2])], axis=1) / np.maximum(size, 1)[:, None]
+    outside = np.bincount(labels[~hole], minlength=count)
+    known = (outside > 0.5 * size) | ((kind is not None) & (outside >= 30))
+    loose_ids = np.unique(labels[loose])
+    ref_ids = np.flatnonzero(known & (outside >= 30))
+    result, choices = np.zeros(count, np.float32), {}
+    source = np.full(count, -1)
+    if not len(ref_ids):
+        return result, choices, (mean, source, ref_ids, np.zeros(0))
+    ref_depth = np.array([np.median(near[(labels == i) & ~hole]) for i in ref_ids], np.float32)
+    ys, xs = np.indices(labels.shape)
+    middle = np.stack([np.bincount(labels.ravel(), weights=v.ravel(), minlength=count) for v in (ys, xs)], axis=1) \
+        / np.maximum(size, 1)[:, None]
+    diagonal = math.hypot(*labels.shape)
+    for g in loose_ids:
+        if kind is not None and kind[g] >= 0 and kind[g] not in SURFACE_KINDS:
+            if kind[g] in FAR_KINDS:
+                continue  # Aussicht bleibt Aussicht
+            same = kind[ref_ids] == kind[g]
+            if same.any():  # das naechste richtige Ding derselben Art (der andere Stuhl)
+                space = np.linalg.norm(mean[ref_ids] - mean[g], axis=1) \
+                    + 10 * np.linalg.norm(middle[ref_ids] - middle[g], axis=1) / diagonal
+                space[~same | (ref_ids == g)] = np.inf
+                if np.isfinite(space.min()):
+                    result[g] = ref_depth[int(np.argmin(space))]
+                    source[g] = ref_ids[int(np.argmin(space))]
+                    continue
+        # Aussehen zaehlt am meisten, raeumliche Naehe entscheidet zwischen gleich aussehenden Flaechen
+        score = np.linalg.norm(mean[ref_ids] - mean[g], axis=1) \
+            + 10 * np.linalg.norm(middle[ref_ids] - middle[g], axis=1) / diagonal
+        score[ref_ids == g] = np.inf  # nicht mit sich selbst vergleichen
+        best = int(np.argmin(score))
+        if score[best] > LOOK_ALIKE:
+            continue
+        other = np.abs(np.log(ref_depth / ref_depth[best])) > 0.25
+        if other.any() and score[other].min() < score[best] + 2.0:  # zwei Moeglichkeiten
+            second = np.flatnonzero(other)[np.argmin(score[other])]
+            choices[g] = (float(ref_depth[best]), float(ref_depth[second]))
+            continue
+        result[g] = ref_depth[best]
+        source[g] = ref_ids[best]
+    return result, choices, (mean, source, ref_ids, ref_depth)
+
+
+def _classify(classes, image, box, cols, rows, shape) -> np.ndarray:
+    """Klasse je Pixel des Ausschnitts aus einer Ansicht, die den Kreis gut zeigt."""
+    h, w = shape
+    x0, y0, x1, y1 = box
+    up = (0.5 - (y0 + y1) / 2 / h) * 180
+    center = ((x0 + x1) / 2 / w - 0.5) * 360
+    closest = min(abs(0.5 - y0 / h), abs(0.5 - y1 / h)) * math.pi if (y0 - h / 2) * (y1 - h / 2) > 0 else 0.0
+    need = max((x1 - x0) / w * 360 * math.cos(closest), 1.5 * (y1 - y0) / h * 180)
+    fov = float(np.clip(2.0 * need, 25, MAX_VIEW))
+    lon, lat, _ = _tile(center, up, fov, SQUARE, SQUARE)
+    size = min(w, round(SQUARE / fov * 360 * 1.2 / 2) * 2)
+    picture = image if size >= w else cv2.resize(image, (size, round(size * h / w)), interpolation=cv2.INTER_AREA)
+    found = classes(_sample(picture, lon, lat)).astype(np.float32)
+    return _project(found, center, up, fov, cols, rows, shape, nearest=True).astype(np.int16)
+
+
+def repair(image: np.ndarray, near: np.ndarray, outline, model=None, progress=None, classes=None):
     """outline: eingekreiste Linie als (x, y) in Bildpixeln; x darf ueber den Bildrand hinausgehen.
 
     Liefert (Zeilen, Spalten, Maske, [(Name, neue Tiefe des Ausschnitts), ...]) oder None bei zu kleinem Kreis.
@@ -232,6 +402,131 @@ def repair(image: np.ndarray, near: np.ndarray, outline, model=None, progress=No
         small_lab, small_hole, small_part = lab, hole, part
     pixels = np.float32(w * 0.064 / 1.6 / (2 * math.pi))  # Naehe -> Versatz der Augen in Pixeln
     calm = cv2.GaussianBlur(small_lab, (0, 0), 0.8)
+    small_color = color if factor == 1 else cv2.resize(color, size, interpolation=cv2.INTER_AREA)
+    areas = _areas(small_color)
+    kind = kinds = None
+    if classes is not None:
+        try:
+            kinds = _classify(classes, image, (x0, y0, x1, y1), cols, rows, (h, w))
+            kinds = cv2.resize(kinds, size, interpolation=cv2.INTER_NEAREST) if factor > 1 else kinds
+            group, anchored, kind_of = _kind_groups(areas, kinds, small_hole)
+            kind = np.full(group.max() + 1, -1)
+            kind[group] = kind_of
+        except Exception as error:  # Erkennung nicht verfuegbar: nur nach Farbe
+            kind = kinds = None
+            print(f"Hinweis: Reparieren ohne Raum-Erkennung ({error})", flush=True)
+    if kind is None:
+        group, anchored = _groups(areas, small_hole, small_lab)
+    feature = _features(small_lab)
+    # 1. Flaechen, die ueber den Kreis hinausgehen: innen so fortsetzen, wie sie aussen richtig sind
+    member = group[areas].astype(np.float32)
+    separate = np.dstack([calm, member * 1000])  # zwischen Gruppen fliesst nichts
+    carried = spread(small_part, small_hole, separate, 1e-7)
+    tied = anchored[areas] & small_hole
+    loose_base = ~anchored[areas] & small_hole
+
+    def settle(base, loose_value=None, smooth_value=None):
+        """Neue Tiefe des Ausschnitts, Flaeche fuer Flaeche.
+
+        Ueber den Kreis hinausreichende Flaechen, die im Kreis gebrochen sind, werden fortgesetzt. Lose Flaechen
+        bekommen der Reihe nach: KI-Tiefe (loose_value), die Tiefe eines gleichen Dings in der Naehe oder die Tiefe
+        dessen, worauf sie stehen. smooth_value ersetzt das alles (Variante "Glatt").
+        """
+        why = np.zeros(areas.shape, np.uint8)
+        far_seen = None
+        ring_top = float(np.percentile(small_part[~small_hole], 95)) if (~small_hole).any() else 0.0
+        far_ring = ~small_hole & (small_part < 0.15)
+        if far_ring.sum() > 30 and loose_value is not None:
+            far_seen = float(np.median(loose_value[far_ring]))
+        new = base.copy()
+        unsure = np.zeros(areas.shape, bool)
+        off = np.abs(np.log(np.maximum(carried, 0.01) / np.maximum(base, 0.01))) > CHANGE
+        log_base = np.log(np.maximum(base, 0.01)).astype(np.float32)
+        jumps = cv2.morphologyEx(log_base, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0.2
+        for g in np.unique(group[areas][tied]):
+            part_of = tied & (group[areas] == g)
+            outer = (group[areas] == g) & ~small_hole
+            if jumps[outer].mean() > 0.02:  # aussen selbst mit Spruengen: kein verlaesslicher Anker
+                continue
+            share = off[part_of].mean()
+            if 0.1 < share < 0.9:  # im Kreis gebrochen: ein Teil stimmt schon, der Rest wird fortgesetzt
+                fix = part_of & off
+                new[fix] = carried[fix]
+                why[fix] = 1
+            elif share >= 0.9:  # ganz anders als aussen: wie eine lose Flaeche pruefen
+                unsure[part_of] = True
+        heights, labels = np.indices(areas.shape)[0], group[areas]
+        far_look = None
+        loose = loose_base | unsure
+        match_depth, choices, (look, source, ref_ids, ref_depth) = _look_alike(labels, loose, small_hole, small_lab, base, kind)
+        far_refs = ref_ids[ref_depth < 0.15] if len(ref_depth) else ref_ids[:0]
+        far_look = look[far_refs] if len(far_refs) else None
+        order = sorted(np.unique(labels[loose]), key=lambda g: -heights[labels == g].max())
+        done = np.zeros(areas.shape, bool)
+        for g in order:
+            region = loose & (labels == g)
+            done |= region
+            if smooth_value is not None:
+                if np.median(np.abs(np.log(np.maximum(smooth_value[region], 0.01) / np.maximum(base[region], 0.01)))) > CHANGE:
+                    new[region] = smooth_value[region]
+                continue
+            have = float(np.median(new[region]))
+            # Ein fehlendes Ding wirkt fast immer zu weit weg (es verschmilzt mit dem Hintergrund).
+            # KI: wenn sie die Flaeche deutlich naeher sieht
+            if loose_value is not None:
+                seen = float(np.median(loose_value[region]))
+                # Sieht die KI die Flaeche gleich wie die bekannte Aussicht, kann sie sie nicht unterscheiden
+                like_far = far_seen is not None and abs(math.log(seen / far_seen)) < 2 * CHANGE
+                # Nach hinten nur, wenn die Flaeche naeher ist als fast alles rundherum (eine Beule)
+                backwards_ok = have > ring_top
+                if abs(math.log(seen / max(have, 0.01))) > 2 * CHANGE and not like_far \
+                        and (seen > have or backwards_ok):
+                    new[region] = loose_value[region]
+                    why[region] = 2
+                    continue
+            # Gleiches Aussehen wie eine richtige Flaeche in der Naehe (der zweite Stuhl, der Rest des Storens)
+            blind = loose_value is not None and far_seen is not None and \
+                abs(math.log(float(np.median(loose_value[region])) / far_seen)) < 2 * CHANGE
+            if g in choices and loose_value is not None and not (blind and kind is not None):
+                # Zwei gleich aussehende Flaechen mit verschiedener Tiefe: die KI entscheidet, welche passt
+                seen = float(np.median(loose_value[region]))
+                pick = min(choices[g], key=lambda depth: abs(math.log(seen / depth)))
+                if abs(math.log(pick / max(have, 0.01))) > 1.5 * CHANGE:
+                    new[region] = pick
+                    why[region] = 3
+                continue
+            if match_depth[g] > 0 and not (g in choices):
+                if abs(math.log(match_depth[g] / max(have, 0.01))) > 1.5 * CHANGE:
+                    # Jede Farbflaeche einzeln: sieht sie dem Vorbild aehnlicher als der Aussicht?
+                    region = region & _like_source(areas, region, feature, look[source[g]], far_look,
+                                                       None if kinds is None or kind is None else kinds == kind[g])
+                    why[region] = 3
+                continue
+            # Unterkante: das Pixel direkt darunter, das nicht zur Flaeche gehoert
+            whole = labels == g
+            below = np.zeros_like(whole)
+            below[1:] = whole[:-1] & ~whole[1:]
+            under = new[below & (~loose | (done & ~region))]
+            if under.size >= 3:
+                support = float(np.median(under))
+                if np.median(new[region]) < 0.85 * support:  # steht weiter weg als sein Boden: unmoeglich
+                    new[region] = support
+                    why[region] = 4
+                    continue
+            if unsure[region].any():  # nichts anderes passt: so fortsetzen, wie die Flaeche aussen ist
+                new[region] = carried[region]
+                why[region] = 1
+        DEBUG[:] = (DEBUG + [why])[-8:]
+        return new
+
+    def keep_right(small_new, full_new):
+        """Nur geaenderte Flaechen bekommen die neue Tiefe, genau bis zur Farbkante."""
+        take = np.abs(np.log(np.maximum(small_new, 0.01) / np.maximum(small_part, 0.01))) > 1e-4
+        take = take if factor == 1 else _enlarge(take.astype(np.float32), small_lab, lab) > 0.5
+        return np.where(take & hole, full_new, part).astype(np.float32)
+
+    def large_sharp(value):
+        return value if factor == 1 else _enlarge(value, small_lab, lab)
 
     def large(value):
         return value if factor == 1 else cv2.resize(value, (len(cols), len(rows)), interpolation=cv2.INTER_LINEAR)
@@ -252,10 +547,6 @@ def repair(image: np.ndarray, near: np.ndarray, outline, model=None, progress=No
         sets = [views, whole] if len(views) > 1 else [views] if views else []
         for number, chosen in enumerate(sets):
             fresh, sure = _combine(chosen, cols, rows, (h, w))
-            whole_hole, small_whole = hole, small_hole
-            # Wo nur unglaubwuerdige Ansichten hinschauen, bleibt die bisherige Tiefe
-            hole = hole & sure
-            small_hole = small_hole & (cv2.resize(sure.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0)
             small = fresh if factor == 1 else cv2.resize(fresh, size, interpolation=cv2.INTER_AREA)
             # Restlichen Unterschied zur Umgebung weich nach innen verteilen: kein Absatz am Kreisrand
             ratio = cv2.medianBlur(np.log(np.maximum(small_part, 0.01) / small).astype(np.float32), 5)
@@ -276,11 +567,14 @@ def repair(image: np.ndarray, near: np.ndarray, outline, model=None, progress=No
                     outside = cv2.medianBlur((label > 0.5).astype(np.uint8), 5)
                 far = spread(small_part, small_hole | ~view_out, None)
                 fresh = np.where(_enlarge(outside.astype(np.float32), small_lab, lab) > 0.5, np.minimum(large(far), fresh), fresh)
-            results.append((f"KI {number + 1}", finish(fresh)))
-            hole, small_hole = whole_hole, small_whole
-    around = spread(small_part, small_hole, calm)
-    around = around if factor == 1 else _enlarge(around, small_lab, lab)
-    results.append(("Umgebung", finish(around)))
-    smooth = large(spread(small_part, small_hole, None))
-    results.append(("Glatt", np.where(hole, smooth, part).astype(np.float32)))
+            small_fresh = fresh if factor == 1 else cv2.resize(fresh, size, interpolation=cv2.INTER_AREA)
+            chosen_small = settle(small_part, small_fresh)
+            results.append((f"KI {number + 1}", keep_right(chosen_small, finish(large_sharp(chosen_small)))))
+    # Ohne KI: verankerte Flaechen fortsetzen, lose Flaechen auf ihren Boden stellen
+    chosen_small = settle(small_part)
+    results.append(("Umgebung", keep_right(chosen_small, finish(large_sharp(chosen_small)))))
+    # Glatt: alles Falsche weich aus der Umgebung (Flecken mitten auf einer Flaeche)
+    guess = spread(small_part, small_hole, None)
+    smooth = settle(small_part, smooth_value=guess)
+    results.append(("Glatt", keep_right(smooth, large(smooth))))
     return rows, cols % w, hole, results
