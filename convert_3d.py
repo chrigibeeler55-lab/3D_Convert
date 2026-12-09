@@ -58,7 +58,7 @@ VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 PICO_MAX_WIDTH = 5760        # Video
 PICO_MAX_IMAGE_WIDTH = 8192  # Einzelbild
 CACHE = Path(__file__).resolve().parent / "cache"  # berechnete Tiefen fuer den Editor (die letzten 5)
-DEPTH_VERSION = 2
+DEPTH_VERSION = 3
 on_status = None  # vom Fenster gesetzt: on_status(text, anteil 0..1 oder None). Darf Cancelled ausloesen.
 _END = object()
 
