@@ -30,8 +30,9 @@ class DepthEditor:
     """
 
     def __init__(self, image: np.ndarray, near: np.ndarray, title: str, done, parent=None, start=None,
-                 duration: float = 0.0, embed: bool = False):
+                 duration: float = 0.0, embed: bool = False, save=None):
         self.paint, self.done, self.finished = DepthPaint(image, near, start), done, False
+        self.save, self.saving = save, None  # save(near): speichert laufend, damit nichts verloren geht
         if embed:
             self.window = ttk.Frame(parent)
             self.window.pack(fill="both", expand=True)
@@ -301,6 +302,7 @@ class DepthEditor:
             self.paint.end()
             self.last = None
             self.draw()
+            self.changed()
 
     def move(self, event) -> None:
         if self.grab:
@@ -330,11 +332,13 @@ class DepthEditor:
         if self.last is None and not self.working and self.paint.undo():
             self._forget_variants()
             self.draw()
+            self.changed()
 
     def redo(self) -> None:
         if self.last is None and not self.working and self.paint.redo():
             self._forget_variants()
             self.draw()
+            self.changed()
 
     # --- Reparieren: einkreisen, neu berechnen, Variante waehlen ------------------------
 
@@ -407,6 +411,7 @@ class DepthEditor:
         rows, cols, mask, results = self.offer
         name, value = results[self.choice]
         self.paint.replace(rows, cols, mask, value)
+        self.changed()
         self.variant["text"] = f"Andere Variante ({self.choice + 1}/{len(results)})"
         self.status["text"] = f"Repariert: {name}. Passt es nicht, \"Andere Variante\" klicken oder Strg+Z."
         self.draw()
@@ -493,17 +498,46 @@ class DepthEditor:
                 "Tiefe bearbeiten", "Änderungen verwerfen und abbrechen?", parent=self.window):
             self._close(None)
 
+    def changed(self) -> None:
+        """Nach jeder Aenderung kurz warten und dann im Hintergrund speichern."""
+        if self.save is None or self.finished:
+            return
+        if self.saving is not None:
+            self.window.after_cancel(self.saving)
+        self.saving = self.window.after(1200, self._save_now)
+
+    def _save_now(self) -> None:
+        self.saving = None
+        if self.finished or self.last is not None:  # mitten im Strich: spaeter
+            if not self.finished:
+                self.changed()
+            return
+        near, save = self.paint.near.copy(), self.save
+
+        def work():
+            try:
+                save(near)
+            except Exception as error:
+                print(f"Speichern der Korrektur fehlgeschlagen: {error}", flush=True)
+        threading.Thread(target=work, daemon=True).start()
+
     def _close(self, result, following=None) -> None:
         if self.finished:
             return
+        if self.saving is not None:
+            self.window.after_cancel(self.saving)
+            self.saving = None
+        if result is None and self.save is not None and self.paint.touched:
+            self.save(self.paint.near)  # auch beim Abbrechen bleibt die Arbeit erhalten
         self.stop_preview()
         self.finished, self.model, self.offer, self.classes = True, None, None, None
         self.window.destroy()
         self.done(result, following)
 
 
-def edit(image, near, title, start=None, duration=0.0):
+def edit(image, near, title, start=None, duration=0.0, save=None):
     """Oeffnet den Editor und wartet. Liefert (neue Karte oder None bei Abbruch, naechste Sekunde oder None)."""
     result = []
-    DepthEditor(image, near, title, lambda *values: result.append(values), start=start, duration=duration).window.mainloop()
+    DepthEditor(image, near, title, lambda *values: result.append(values), start=start, duration=duration,
+                save=save).window.mainloop()
     return result[0] if result else (None, None)

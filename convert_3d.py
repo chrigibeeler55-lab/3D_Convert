@@ -268,6 +268,7 @@ def refine_room(source: Path, image, depth, seen):
 def convert_image(source: Path, model, codec: str, edit=None) -> Path:
     """Wandelt ein einzelnes 360-Grad-Bild um. JPG bleibt JPG, PNG und TIFF bleiben verlustfrei."""
     import cv2
+    import numpy as np
     from vr3d.edits import apply_delta, find_edits, store_edit
     from vr3d.fine import flatten
 
@@ -277,14 +278,18 @@ def convert_image(source: Path, model, codec: str, edit=None) -> Path:
     depth, fine = image_depth(source, image, model, edit is not None)
     shown = fine if fine is not None else flatten(depth, width, height) if edit or find_edits(source) else None
     delta = next((delta for _, delta in find_edits(source) if delta.shape == (height, width)), None)
+    if delta is not None:
+        print(f"Gespeicherte Korrektur geladen ({int(np.count_nonzero(delta))} Pixel).", flush=True)
+    elif find_edits(source):
+        print("Gespeicherte Korrektur passt nicht zur Bildgroesse und wird nicht verwendet.", flush=True)
     if edit:
-        near, _ = edit(image, shown, source.name, None if delta is None else shown + delta)
+        near, _ = edit(image, shown, source.name, None if delta is None else shown + delta,
+                       save=lambda near: store_edit(source, near - shown))
         if near is None:
             raise Cancelled
         delta = near - shown
         store_edit(source, delta)
-    elif delta is not None:
-        print("Gespeicherte Korrektur aus dem Editor wird verwendet.", flush=True)
+        print(f"Korrektur gespeichert ({int(np.count_nonzero(delta))} Pixel).", flush=True)
     status("3D-Bild wird berechnet ...")
     if fine is not None:
         from vr3d.still import render_pair
@@ -331,7 +336,8 @@ def edit_video(source: Path, info, model, edit) -> None:
         frame, shown = cv2.resize(frame, size, interpolation=cv2.INTER_AREA), flatten(depth, *size)
         earlier = [delta for time, delta in find_edits(source) if time <= seconds and delta.shape == shown.shape]
         near, following = edit(frame, shown, f"{source.name}, Sekunde {seconds:g}",
-                               shown + earlier[-1] if earlier else None, info.duration or 1.0)
+                               shown + earlier[-1] if earlier else None, info.duration or 1.0,
+                               save=lambda near, at=seconds, base=shown: store_edit(source, near - base, at))
         if near is None:
             raise Cancelled
         store_edit(source, near - shown, seconds)

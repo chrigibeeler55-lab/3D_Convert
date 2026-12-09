@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 
 import cv2
@@ -25,7 +26,15 @@ def find_edits(source: Path) -> list[tuple[float, np.ndarray]]:
     return sorted(found, key=lambda item: item[0])
 
 
+_WRITING = threading.Lock()  # der Editor speichert laufend im Hintergrund
+
+
 def store_edit(source: Path, delta: np.ndarray, seconds: float = 0.0) -> None:
+    with _WRITING:
+        _store(source, delta, seconds)
+
+
+def _store(source: Path, delta: np.ndarray, seconds: float) -> None:
     path = edit_path(source, seconds)
     if seconds or np.any(delta):
         save_edit(path, delta, seconds)

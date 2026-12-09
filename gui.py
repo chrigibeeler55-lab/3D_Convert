@@ -141,7 +141,7 @@ class App:
             self.bar.configure(mode="determinate", value=share)
         self.moving = share is None
 
-    def show_editor(self, image, near, title, start, duration, answer) -> None:
+    def show_editor(self, image, near, title, start, duration, save, answer) -> None:
         from editor import DepthEditor
 
         def done(result, following):
@@ -149,7 +149,8 @@ class App:
             self.show_progress("Wird abgebrochen ..." if result is None else "Wird vorbereitet ...")
             answer.put((result, following))
         try:
-            self.editor = DepthEditor(image, near, title, done, self.new_page("editor"), start, duration, embed=True)
+            self.editor = DepthEditor(image, near, title, done, self.new_page("editor"), start, duration, embed=True,
+                                      save=save)
         except Exception as error:
             traceback.print_exc()
             self.show_start()
@@ -217,12 +218,12 @@ class App:
                 convert_3d.keep_awake(False)
             self.events.put(("end", (source, target, error)))
 
-    def open_editor(self, image, near, title, start=None, duration=0.0):
+    def open_editor(self, image, near, title, start=None, duration=0.0, save=None):
         """Vom Arbeitsthread gerufen: Editor im Fenster zeigen und auf das Ergebnis warten."""
         if self.cancel.is_set():
             return None, None
         answer: queue.Queue = queue.Queue()
-        self.events.put(("edit", (image, near, title, start, duration, answer)))
+        self.events.put(("edit", (image, near, title, start, duration, save, answer)))
         return answer.get()
 
     def poll(self) -> None:
