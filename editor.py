@@ -78,7 +78,14 @@ class DepthEditor:
         self.variant.pack(side="left", padx=2)
         ttk.Button(bar, text="Rückgängig", command=self.undo).pack(side="left", padx=(14, 2))
         ttk.Button(bar, text="Wiederholen", command=self.redo).pack(side="left", padx=2)
-        self.preview = ttk.Button(bar, text="3D-Vorschau", command=self.toggle_preview)
+        # Ansicht: Tiefenkarte, Wackelbild oder Farb-3D fuer Brillen
+        self.view = tk.StringVar(value="tiefe")
+        self.preview = ttk.Menubutton(bar, text="3D-Vorschau ▾")
+        menu = tk.Menu(self.preview, tearoff=False)
+        for value, text in (("tiefe", "Aus: Tiefenkarte"), ("wackeln", "Wackelbild"),
+                            ("rot-cyan", "Rot-Cyan-Brille"), ("gruen-magenta", "Grün-Magenta-Brille")):
+            menu.add_radiobutton(label=text, value=value, variable=self.view, command=self.change_view)
+        self.preview["menu"] = menu
         self.preview.pack(side="left", padx=(14, 2))
         ttk.Button(bar, text="Ganzes Bild", command=self.fit).pack(side="left", padx=2)
         ttk.Button(bar, text="Abbrechen", command=self.cancel).pack(side="right", padx=2)
@@ -181,6 +188,8 @@ class DepthEditor:
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         if width < 8 or height < 8:
             return
+        if frame is None and self.view.get() in ("rot-cyan", "gruen-magenta") and self.last is None:
+            frame = self._glasses(width, height)
         if frame is None:
             mix = self.mix.get() / 100
             near = self.visible(self.paint.near, width, height)
@@ -415,19 +424,36 @@ class DepthEditor:
 
     # --- 3D-Vorschau: linkes und rechtes Auge im Wechsel -------------------------------
 
+    def change_view(self) -> None:
+        self.stop_preview()
+        view = self.view.get()
+        names = {"tiefe": "3D-Vorschau", "wackeln": "Wackelbild", "rot-cyan": "Rot-Cyan", "gruen-magenta": "Grün-Magenta"}
+        self.preview["text"] = names[view] + " ▾"
+        if view == "wackeln":
+            self.toggle_preview()
+        else:
+            self.draw()
+
+    def _eyes(self, width: int, height: int):
+        from vr3d.still import quick_eye
+
+        left = self.visible(self.paint.image, width, height)
+        y = self.to_image(0, 0)[1] + (np.arange(height) + 0.5) / self.scale
+        return left, quick_eye(left, self.visible(self.paint.near, width, height), y, self.paint.near.shape, self.scale)
+
+    def _glasses(self, width: int, height: int) -> np.ndarray:
+        """Bild fuer die Farbbrille, mit der aktuellen Tiefe (also auch mit allen Korrekturen)."""
+        from vr3d.still import anaglyph
+
+        return anaglyph(*self._eyes(width, height), self.view.get())
+
     def toggle_preview(self) -> None:
         if self.wiggle:
             self.stop_preview()
             self.draw()
             return
-        from vr3d.still import quick_eye
-
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
-        left = self.visible(self.paint.image, width, height)
-        y = self.to_image(0, 0)[1] + (np.arange(height) + 0.5) / self.scale
-        right = quick_eye(left, self.visible(self.paint.near, width, height), y, self.paint.near.shape, self.scale)
-        self.preview["text"] = "Vorschau beenden"
-        self.wiggle = [left, right]
+        self.wiggle = list(self._eyes(width, height))
         self._next_eye(0)
 
     def _next_eye(self, side: int) -> None:
@@ -439,7 +465,9 @@ class DepthEditor:
         if self.wiggle:
             self.wiggle = None
             self.window.after_cancel(self.timer)
-            self.preview["text"] = "3D-Vorschau"
+            if self.view.get() == "wackeln":  # Wackelbild endet bei jeder Bearbeitung
+                self.view.set("tiefe")
+                self.preview["text"] = "3D-Vorschau ▾"
 
     # --- Ende ----------------------------------------------------------------------
 

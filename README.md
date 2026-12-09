@@ -168,6 +168,10 @@ Manches verrät ein Foto nicht, z. B. ob eine Pflanze in der Vase steht oder wei
 ## Tiefe selbst bearbeiten (Editor)
 
 Im Programmfenster öffnet sich der Editor von selbst (ausser bei „Ohne Bearbeiten direkt berechnen“).
+**3D-Vorschau:** Im Menü „3D-Vorschau“ lässt sich das Bild schon vor dem Berechnen als Wackelbild oder für eine
+**Rot-Cyan-** bzw. **Grün-Magenta-Brille** anzeigen, mit allen Korrekturen. Die Brillen-Ansicht bleibt beim Zoomen und
+Bearbeiten aktiv.
+
 **Kanten automatisch** (eingeschaltet): Grob über einen Gegenstand malen genügt. Beim Loslassen füllt das Programm
 die Änderung bis an die Kante des Gegenstands auf und nimmt zurück, was darüber hinaus gemalt wurde. Wo der Strich
 beginnt, legt fest, was der Gegenstand ist. Für pixelgenaues Malen ausschalten.

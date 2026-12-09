@@ -287,3 +287,14 @@ def test_rough_stroke_snaps_to_the_object_edges():
     assert np.abs(paint.near[150:250, 510:600] - 0.2).max() < 0.02  # Uebermaltes zurueckgenommen
     assert np.abs(paint.near[:140] - 0.2).max() < 0.02
     assert paint.undo() and np.array_equal(paint.near, near)
+
+
+def test_anaglyph_puts_left_eye_into_the_right_colour():
+    from vr3d.still import anaglyph
+
+    left = np.full((4, 4, 3), (10, 20, 200), np.uint8)
+    right = np.full((4, 4, 3), (50, 60, 70), np.uint8)
+    red = anaglyph(left, right, "rot-cyan")
+    assert red[0, 0, 2] == cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)[0, 0] and tuple(red[0, 0, :2]) == (50, 60)
+    green = anaglyph(left, right, "gruen-magenta")
+    assert green[0, 0, 1] == red[0, 0, 2] and (green[0, 0, 0], green[0, 0, 2]) == (50, 70)

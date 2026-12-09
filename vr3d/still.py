@@ -116,3 +116,19 @@ def quick_eye(view: np.ndarray, near: np.ndarray, rows: np.ndarray, full_shape, 
     shift = np.maximum(shift - float(np.percentile(shift, 20)), 0).astype(np.float32)
     _render_eye(np.ascontiguousarray(view), np.ascontiguousarray(shift), out, True, 255.0)
     return out
+
+
+def anaglyph(left: np.ndarray, right: np.ndarray, glasses: str) -> np.ndarray:
+    """Farb-3D-Bild fuer Brillen: "rot-cyan" (rot links) oder "gruen-magenta" (gruen links). BGR rein und raus.
+
+    Halbfarben: Das linke Auge bekommt die Helligkeit, das rechte die Farbe. Das flimmert weniger als volle Farbe.
+    """
+    luma = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
+    out = right.copy()
+    if glasses == "rot-cyan":
+        out[..., 2] = luma
+    elif glasses == "gruen-magenta":
+        out[..., 1] = luma
+    else:
+        raise ValueError(glasses)
+    return out
