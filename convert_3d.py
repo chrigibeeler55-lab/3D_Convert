@@ -59,7 +59,7 @@ PICO_MAX_WIDTH = 5760        # Video
 PICO_MAX_IMAGE_WIDTH = 8192  # Einzelbild
 LEARN = Path(__file__).resolve().parent / "Lernen"  # deine Korrekturen als Lern-Beispiele
 CACHE = Path(__file__).resolve().parent / "cache"  # berechnete Tiefen fuer den Editor (die letzten 5)
-DEPTH_VERSION = 3
+DEPTH_VERSION = 4
 on_status = None  # vom Fenster gesetzt: on_status(text, anteil 0..1 oder None). Darf Cancelled ausloesen.
 _END = object()
 

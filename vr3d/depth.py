@@ -246,6 +246,15 @@ class DepthEstimator:
                 self.segment = None
         return self.seen is not None
 
+    def _outdoors(self, frame) -> bool:
+        """Keine Decke, oben Himmel und Baeume: draussen, auch wenn die Tiefe nach Raum aussieht."""
+        if not self._understand(frame):
+            return False
+        h = self.seen["ceiling"].shape[0]
+        up = (0.5 - (np.arange(h) + 0.5) / h) * 180 > 15
+        ceiling, sky = float(self.seen["ceiling"][up].mean()), float(self.seen["window"][up].mean())
+        return ceiling < 0.03 and sky > 0.08
+
     def _room(self, frame, small, depths):
         """Geeichte Tiefe fuer Innenraeume, None im Freien. Entschieden wird je Szene nur einmal."""
         if self.room is False:
@@ -258,7 +267,7 @@ class DepthEstimator:
             fit = room.calibrate_seen(views, layers, *match, self.seen["floor"], self.seen["ceiling"])
         if self.room is None:
             # Im Freien ist das Fernste der Himmel, es gibt also keinen Versatz
-            self.room = fit is not None and float(np.mean(fit[n:])) > 0.06
+            self.room = fit is not None and float(np.mean(fit[n:])) > 0.06 and not self._outdoors(frame)
             if not self.room:
                 return None
         self._understand(frame)
