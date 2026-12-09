@@ -123,7 +123,7 @@ def test_editor_in_image_and_video_conversion(tmp_path, monkeypatch):
 
     calls = []
 
-    def editor(image, near, title, start=None, duration=0.0):
+    def editor(image, near, title, start=None, duration=0.0, save=None):
         calls.append((title, start is not None))
         assert image.shape[:2] == near.shape
         result = (near if start is None else start).copy()
