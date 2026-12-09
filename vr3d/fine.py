@@ -229,7 +229,7 @@ def _compose(frame, seen, near, usual, covered, level, fixes, patches) -> np.nda
     result = _build_top(frame, result, doors, level, big("leaves"))
 
     for patch in patches:  # Kabel und Haengelampen sind schon exakt freigestellt
-        if patch.kind == "lampe":
+        if patch.kind == "lampe" and _real_cord(frame, patch):
             tall, wide = patch.alpha.shape
             solid = cv2.copyMakeBorder((patch.alpha > 0.3).astype(np.uint8), 0, 0, 2, 2, cv2.BORDER_CONSTANT)
             value = cv2.copyMakeBorder(patch.near.astype(np.float32), 0, 0, 2, 2, cv2.BORDER_REPLICATE)
@@ -247,6 +247,24 @@ def _compose(frame, seen, near, usual, covered, level, fixes, patches) -> np.nda
             part = result[patch.y:patch.y + patch.alpha.shape[0], patch.x:patch.x + patch.alpha.shape[1]]
             part[patch.alpha > 0.5] = value
     return result
+
+
+def _real_cord(frame, patch) -> bool:
+    """Ein Kabel ist auf ganzer Laenge als Linie sichtbar. Sonst ist es z. B. ein verlaengerter Baumstamm."""
+    tall, wide = patch.alpha.shape
+    inside = patch.alpha > 0.5
+    thin = inside.any(axis=1) & (inside.sum(axis=1) < max(6, frame.shape[1] / 360))
+    rows = np.flatnonzero(thin)
+    if len(rows) < 0.3 * tall or len(rows) < 2 * np.median(inside[rows].sum(axis=1)) + 8:
+        return True
+    w, sides = frame.shape[1], []
+    for y in rows[::max(1, len(rows) // 120)]:
+        cols = np.flatnonzero(inside[y])
+        line = frame[patch.y + y, (patch.x + cols) % w].astype(np.float32).mean(axis=0)
+        sides.append(min(float(np.abs(frame[patch.y + y, (patch.x + x) % w].astype(np.float32) - line).max())
+                         for x in (cols[0] - 4, cols[-1] + 4)))
+    upper = sides[:max(1, len(sides) // 2)]
+    return bool(np.mean(np.array(upper) > 5) > 0.5)
 
 
 def _build_top(frame, near, doors, level, leaves) -> np.ndarray:
@@ -284,7 +302,7 @@ def _build_top(frame, near, doors, level, leaves) -> np.ndarray:
     part = result[row(11):]
     part[:] = np.where(post & doors, np.maximum(part, middle), part)
     foot = np.maximum(middle, np.tan(np.clip(-lat, 0, 1.5)))
-    result = np.where(post & doors & (lat < -math.radians(12)) & (result < 1.3 * foot), foot, result).astype(np.float32)
+    result = np.where(post & doors & (lat < -math.radians(12)) & (result < 1.3 * foot) & (middle >= foot), foot, result).astype(np.float32)
     # Schwelle: Ein schmaler, unscharfer Wulst quer vor der Scheibe knickt sonst die Bodenfugen
     ground = np.tan(np.clip(-lat, 0.01, 1.5)).astype(np.float32)
     ratio = result / ground

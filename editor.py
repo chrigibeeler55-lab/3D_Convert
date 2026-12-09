@@ -330,7 +330,7 @@ class DepthEditor:
 
     def _start_repair(self, outline) -> None:
         """Rechnet in einem eigenen Thread, damit das Fenster bedienbar bleibt."""
-        self.working, result = True, []
+        self.working, result, step = True, [], [None]
         self.status["text"] = "Wird repariert ..." if self.model else "Wird repariert (beim ersten Mal wird die KI geladen) ..."
         self.canvas.configure(cursor="watch")
 
@@ -345,7 +345,8 @@ class DepthEditor:
                         self.model = FineDepth()
                     except Exception as error:  # z. B. kein Internet beim ersten Mal
                         print(f"Hinweis: Reparieren ohne KI ({error})", flush=True)
-                result.append(repair(self.paint.image, self.paint.near, outline, self.model))
+                result.append(repair(self.paint.image, self.paint.near, outline, self.model,
+                                     lambda done, total: step.__setitem__(0, (done + 1, total))))
             except Exception as error:
                 result.append(error)
 
@@ -355,6 +356,9 @@ class DepthEditor:
             if result:
                 self._end_repair(result[0])
             else:
+                if step[0]:
+                    self.status["text"] = f"Wird repariert: KI schaut genau hin, Ansicht {step[0][0]} von {step[0][1]} ..."
+
                 self.window.after(40, wait)
         threading.Thread(target=work, daemon=True).start()
         wait()

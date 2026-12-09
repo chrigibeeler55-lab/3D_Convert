@@ -232,7 +232,7 @@ def test_repair_with_model_keeps_objects_inside_the_circle():
         return np.where(view.mean(axis=2) < 110, 1.0, wall).astype(np.float32) * 3
 
     rows, cols, mask, results = repair(image, near, np.c_[1000 + 60 * np.cos(angle), 500 + 60 * np.sin(angle)], model)
-    assert results[0][0] == "KI"
+    assert results[0][0] == "KI 1"
     value = np.where(mask, results[0][1], 0.5)
     middle = value[len(rows) // 2, len(cols) // 2]
     assert middle > 0.8 and abs(value[5, 5] - 0.5) < 0.02
