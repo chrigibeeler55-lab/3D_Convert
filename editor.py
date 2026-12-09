@@ -12,7 +12,7 @@ from vr3d.paint import DepthPaint, colorize, to_meters
 
 MAX_PEN = 2000
 LASSO_HELP = "Reparieren: Fehler mit gedrückter linker Maustaste einkreisen, mit etwas Abstand rundherum.   |   "
-HELP = ("Linke Maustaste: malen   |   Rechte Maustaste ziehen: verschieben   |   Mausrad: Zoom   |   "
+HELP = ("Linke Maustaste: grob über einen Gegenstand malen, die Kanten passt das Programm an   |   Rechte Maustaste ziehen: verschieben   |   Mausrad: Zoom   |   "
         "Strg+Mausrad oder + / −: Stiftgrösse   |   Alt+Klick: Pipette   |   Strg+Z: Rückgängig")
 
 
@@ -54,7 +54,7 @@ class DepthEditor:
         self.item = self.canvas.create_image(0, 0, anchor="nw")
         self.ring = self.canvas.create_oval(0, 0, 0, 0, outline="white", width=2)
         self.loop = self.canvas.create_line(0, 0, 0, 0, fill="#ffffff", width=3, state="hidden")
-        self.status = ttk.Label(self.window, text=LASSO_HELP + HELP)
+        self.status = ttk.Label(self.window, text=HELP)
         self.status.pack(fill="x", padx=8, pady=3)
         self._bindings()
 
@@ -63,7 +63,7 @@ class DepthEditor:
     def _controls(self) -> None:
         bar = ttk.Frame(self.window)
         bar.pack(fill="x", padx=8, pady=(8, 2))
-        self.tool = tk.StringVar(value="reparieren")
+        self.tool = tk.StringVar(value="naeher")
         for value, text in (("reparieren", "Reparieren (einkreisen)"), ("naeher", "+ Näher"), ("weiter", "− Weiter"), ("pipette", "Pipette"),
                             ("farbe", "Mit Pipetten-Tiefe malen"), ("original", "Radierer")):
             ttk.Radiobutton(bar, text=text, value=value, variable=self.tool, style="Toolbutton").pack(side="left", padx=2)
@@ -102,6 +102,8 @@ class DepthEditor:
         ttk.Label(bar, text="Pixel").pack(side="left", padx=(2, 10))
         ttk.Label(bar, text="Stärke").pack(side="left")
         ttk.Scale(bar, from_=2, to=100, variable=self.strength, length=90).pack(side="left", padx=(4, 10))
+        self.edges = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Kanten automatisch", variable=self.edges).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(bar, text="Nur gleiche Farbe", variable=self.only_color).pack(side="left")
         ttk.Scale(bar, from_=8, to=70, variable=self.tolerance, length=90).pack(side="left", padx=(4, 12))
         ttk.Label(bar, text="Bild").pack(side="left")
@@ -284,8 +286,12 @@ class DepthEditor:
             self._start_repair(outline)
             return
         if self.last is not None:
+            # Grob gemalt: bis zur Kante des Gegenstands auffuellen, Uebermaltes zuruecknehmen
+            if self.edges.get() and self.tool.get() != "original":
+                self.paint.snap()
             self.paint.end()
             self.last = None
+            self.draw()
 
     def move(self, event) -> None:
         if self.grab:

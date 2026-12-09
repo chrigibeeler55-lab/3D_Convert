@@ -38,6 +38,7 @@ class DepthPaint:
         patch = self.image[rows][:, np.arange(cx - 1, cx + 2) % w]
         self.color = np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).reshape(-1, 3), axis=0).astype(np.float32)
         self.stroke = {}  # Kachel -> (Zustand vor dem Strich, staerkste Deckkraft des Strichs)
+        self.extent, self.settings = None, None
 
     def dab(self, x: float, y: float, radius: float, tool: str, strength: float = 0.3, target: float = 0.0,
             same_color: int = 0) -> tuple[int, int, int, int]:
@@ -70,19 +71,85 @@ class DepthPaint:
             difference = np.sqrt((((lab - self.color) * (0.7, 1.5, 1.5)) ** 2).sum(axis=2))
             amount = amount * np.clip((1.25 * same_color - difference) / (0.5 * same_color), 0, 1).astype(np.float32)
         before, cover = self._stroke_state(rows, cols % w, grid)
+        self.settings = (tool, strength, target, radius, bool(same_color) or fine)
+        box = (x0, x1, y0, y1)
+        self.extent = box if self.extent is None else (min(self.extent[0], x0), max(self.extent[1], x1),
+                                                       min(self.extent[2], y0), max(self.extent[3], y1))
         cover = np.maximum(cover, amount)
         self._store_cover(rows, cols % w, cover)
-        if tool == "naeher":
-            goal = before * (1 + strength) + 0.01 * strength
-        elif tool == "weiter":
-            goal = before / (1 + strength)
-        elif tool == "farbe":
-            goal = before + (target - before) * strength
-        elif tool == "original":
-            goal = before + (self.original[grid] - before) * strength
-        else:
-            raise ValueError(tool)
+        goal = self._goal(before, grid, tool, strength, target)
         self.near[grid] = np.clip(before + (goal - before) * cover, 0, 4)
+        return x0, y0, x1 - x0, y1 - y0
+
+    def _goal(self, before, grid, tool, strength, target):
+        if tool == "naeher":
+            return before * (1 + strength) + 0.01 * strength
+        if tool == "weiter":
+            return before / (1 + strength)
+        if tool == "farbe":
+            return before + (target - before) * strength
+        if tool == "original":
+            return before + (self.original[grid] - before) * strength
+        raise ValueError(tool)
+
+    WORK = 700  # Rechengroesse fuer die Kantensuche
+
+    def snap(self) -> tuple[int, int, int, int] | None:
+        """Strich an die Kanten des Gegenstands anpassen: bis zur Kante auffuellen, Uebermaltes zuruecknehmen.
+
+        Aus dem Strich lernt GrabCut die Farben des Gegenstands (auch mehrfarbig), aus der Umgebung die des
+        Hintergrunds, und schneidet entlang der Bildkanten. Liefert den geaenderten Bereich.
+        """
+        if not self.stroke or self.settings is None or self.settings[4]:
+            return None
+        tool, strength, target, radius, _ = self.settings
+        h, w = self.near.shape
+        reach = max(12.0, 3.0 * radius)  # so weit wird hoechstens nachgefuellt
+        x0, x1 = int(self.extent[0] - reach), int(self.extent[1] + reach)
+        y0, y1 = max(0, int(self.extent[2] - reach)), min(h, int(self.extent[3] + reach))
+        if x1 - x0 > w:
+            return None
+        rows, cols = np.arange(y0, y1), np.arange(x0, x1) % w
+        grid = np.ix_(rows, cols)
+        before, cover = self._stroke_state(rows, cols, grid)
+        color = self.image[grid]
+        factor = max(1.0, max(cover.shape) / self.WORK)
+        size = (max(8, round(len(cols) / factor)), max(8, round(len(rows) / factor)))
+        small_color = cv2.resize(color, size, interpolation=cv2.INTER_AREA) if factor > 1 else color
+        small_cover = cv2.resize(cover, size, interpolation=cv2.INTER_AREA) if factor > 1 else cover
+        painted = small_cover > 0.3
+        if painted.sum() < 20:
+            return None
+        outside = cv2.distanceTransform((~painted).astype(np.uint8), cv2.DIST_L2, 3)
+        core = max(1, round(0.6 * radius / factor))
+        sure = cv2.erode((small_cover > 0.9).astype(np.uint8), cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * core + 1, 2 * core + 1))) > 0
+        mask = np.full(painted.shape, cv2.GC_PR_BGD, np.uint8)
+        mask[painted] = cv2.GC_PR_FGD
+        mask[outside > reach / factor] = cv2.GC_BGD
+        # sicher nur, was auch farblich zum Startpunkt passt (die Pinselmitte kann ueber die Kante geraten)
+        lab = cv2.cvtColor(small_color, cv2.COLOR_BGR2LAB).astype(np.float32)
+        like_start = np.sqrt((((lab - self.color) * (0.7, 1.5, 1.5)) ** 2).sum(axis=2)) < 30
+        mask[sure & like_start] = cv2.GC_FGD
+        mask[[0, -1], :] = np.where(mask[[0, -1], :] == cv2.GC_FGD, cv2.GC_FGD, cv2.GC_BGD)
+        mask[:, [0, -1]] = np.where(mask[:, [0, -1]] == cv2.GC_FGD, cv2.GC_FGD, cv2.GC_BGD)
+        if not (mask == cv2.GC_BGD).any() or not ((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)).any():
+            return None
+        try:
+            cv2.grabCut(small_color, mask, None, np.zeros((1, 65)), np.zeros((1, 65)), 4, cv2.GC_INIT_WITH_MASK)
+        except cv2.error:
+            return None
+        inside = ((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)).astype(np.float32)
+        if factor > 1:  # in voller Groesse an die Farbkanten legen
+            from .repair import _enlarge
+
+            lab = cv2.cvtColor(color.astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
+            small_lab = cv2.cvtColor(small_color.astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
+            inside = (_enlarge(inside, small_lab, lab) > 0.5).astype(np.float32)
+        amount = cv2.GaussianBlur(inside, (0, 0), 0.6)  # Kante einen halben Pixel weich wie im Bild
+        goal = self._goal(before, grid, tool, strength, target)
+        self.near[grid] = np.clip(before + (goal - before) * amount, 0, 4)
+        self._store_cover(rows, cols, amount)
         return x0, y0, x1 - x0, y1 - y0
 
     TILE = 256

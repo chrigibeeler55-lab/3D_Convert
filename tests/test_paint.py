@@ -264,3 +264,26 @@ def test_repair_changes_only_the_wrong_object_and_stops_at_its_edges():
     trees = cv2.erode(((wanted < 0.1) & mask).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # ohne Kantenpixel
     assert np.abs(fixed[cloth] - 0.3).mean() < 0.02
     assert np.abs(fixed[trees] - 0.05).max() < 0.01      # Baeume wie vorher (weniger als ein Pixel Versatz)
+
+
+def test_rough_stroke_snaps_to_the_object_edges():
+    """Grob gemalt: Der ganze Gegenstand wird geaendert, auch wo der Strich nicht hinkam, der Hintergrund nicht."""
+    h, w = 400, 800
+    image = np.zeros((h, w, 3), np.uint8)
+    image[:] = (40, 120, 60)                                 # Hintergrund mit Struktur
+    image[::7] = (60, 140, 80)
+    image[150:250, 300:500] = (210, 215, 220)                # heller Gegenstand
+    near = np.full((h, w), 0.2, np.float32)
+    paint = DepthPaint(image, near)
+    paint.begin(330, 200)
+    for x in range(330, 471, 4):                             # Strich nur durch die Mitte, rechts ueber die Kante
+        paint.dab(x, 200 + (x % 30) - 15, 24, "farbe", 1.0, 0.6)
+    for x in range(470, 530, 4):
+        paint.dab(x, 200, 24, "farbe", 1.0, 0.6)
+    paint.snap()
+    paint.end()
+    inside = paint.near[155:245, 305:495]
+    assert (np.abs(inside - 0.6) < 0.02).mean() > 0.97      # bis zur Kante aufgefuellt
+    assert np.abs(paint.near[150:250, 510:600] - 0.2).max() < 0.02  # Uebermaltes zurueckgenommen
+    assert np.abs(paint.near[:140] - 0.2).max() < 0.02
+    assert paint.undo() and np.array_equal(paint.near, near)

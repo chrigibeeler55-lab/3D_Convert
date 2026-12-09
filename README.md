@@ -168,6 +168,10 @@ Manches verrät ein Foto nicht, z. B. ob eine Pflanze in der Vase steht oder wei
 ## Tiefe selbst bearbeiten (Editor)
 
 Im Programmfenster öffnet sich der Editor von selbst (ausser bei „Ohne Bearbeiten direkt berechnen“).
+**Kanten automatisch** (eingeschaltet): Grob über einen Gegenstand malen genügt. Beim Loslassen füllt das Programm
+die Änderung bis an die Kante des Gegenstands auf und nimmt zurück, was darüber hinaus gemalt wurde. Wo der Strich
+beginnt, legt fest, was der Gegenstand ist. Für pixelgenaues Malen ausschalten.
+
 **Reparieren (einkreisen):** Den Fehler mit gedrückter Maustaste umfahren, egal wie gross. Das Programm zerlegt den
 Kreis an den Farbkanten in Flächen und erkennt, was sie sind (Stuhl, Storen, Baum …). Geändert werden nur die falschen
 Flächen, genau bis zur Kante: Was über den Kreis hinausgeht, wird so fortgesetzt, wie es aussen richtig ist; ein Ding
