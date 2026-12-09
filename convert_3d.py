@@ -57,6 +57,7 @@ from vr3d.video import ConvertError, Reader, Writer, choose_encoder, probe, samp
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
 PICO_MAX_WIDTH = 5760        # Video
 PICO_MAX_IMAGE_WIDTH = 8192  # Einzelbild
+LEARN = Path(__file__).resolve().parent / "Lernen"  # deine Korrekturen als Lern-Beispiele
 CACHE = Path(__file__).resolve().parent / "cache"  # berechnete Tiefen fuer den Editor (die letzten 5)
 DEPTH_VERSION = 3
 on_status = None  # vom Fenster gesetzt: on_status(text, anteil 0..1 oder None). Darf Cancelled ausloesen.
@@ -290,6 +291,13 @@ def convert_image(source: Path, model, codec: str, edit=None) -> Path:
         delta = near - shown
         store_edit(source, delta)
         print(f"Korrektur gespeichert ({int(np.count_nonzero(delta))} Pixel).", flush=True)
+        try:
+            from vr3d.learn import collect, count
+
+            if collect(LEARN, source, image, shown, near):
+                print(f"Als Lern-Beispiel gespeichert ({count(LEARN)} im Ordner Lernen).", flush=True)
+        except Exception as error:  # Lernen darf das Umwandeln nie aufhalten
+            print(f"Hinweis: Lern-Beispiel nicht gespeichert ({error})", flush=True)
     status("3D-Bild wird berechnet ...")
     if fine is not None:
         from vr3d.still import render_pair

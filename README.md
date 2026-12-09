@@ -188,3 +188,11 @@ Die Korrektur wird neben der Datei gespeichert (`..._tiefe.npz`) und beim nächs
 
 Videos: Die Korrektur gilt ab der bearbeiteten Stelle, folgt der Bewegung im Bild und endet beim nächsten
 Schnitt. Mit **Weitere Stelle ...** lässt sich eine andere Sekunde bearbeiten.
+
+## Lern-Ordner
+
+Jedes Mal, wenn du ein Bild im Editor korrigierst und auf **Berechnen** drückst, legt das Programm
+im Ordner `Lernen` (im Programmordner) ein Lern-Beispiel ab: Bild, automatische Tiefe und deine
+korrigierte Tiefe (verkleinert auf 2048 Pixel Breite, etwa 3 MB). Kleine Korrekturen unter 0.5 % der
+Bildfläche werden nicht gespeichert, ein erneut korrigiertes Bild ersetzt sein altes Beispiel.
+Ab etwa 20–50 Beispielen kann die Tiefen-KI damit nachtrainiert werden.
