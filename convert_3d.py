@@ -220,7 +220,11 @@ def image_depth(source: Path, image, model, keep: bool):
         try:
             depth, fine = pickle.loads(cache.read_bytes())
             print("Tiefe ist schon berechnet und wird wiederverwendet.", flush=True)
-            return depth, None if fine is None else fine.astype("float32")
+            if fine is None:
+                return depth, None
+            from vr3d.fine import fill_gaps
+
+            return depth, fill_gaps(fine.astype("float32"))
         except Exception:
             cache.unlink(missing_ok=True)
     status("Tiefenkarte wird berechnet ...")
@@ -233,6 +237,13 @@ def image_depth(source: Path, image, model, keep: bool):
         model.torch.cuda.empty_cache()
     if depth.room and seen and FINE_DEPTH:
         fine = refine_room(source, image, depth, seen)
+        if fine is not None:
+            import numpy as np
+            from vr3d.fine import fill_gaps
+
+            if not np.isfinite(fine).all():
+                print("Hinweis: Luecken in der Tiefe aufgefuellt.", flush=True)
+            fine = fill_gaps(fine)
     if keep:
         CACHE.mkdir(exist_ok=True)
         cache.write_bytes(pickle.dumps((depth if fine is None else None, None if fine is None else fine.astype("float16"))))

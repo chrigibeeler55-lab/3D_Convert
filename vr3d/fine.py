@@ -403,3 +403,24 @@ def flatten(depth, width: int, height: int) -> np.ndarray:
         grid = np.ix_(np.arange(patch.y, patch.y + tall), np.arange(patch.x, patch.x + wide) % width)
         near[grid] = np.where(patch.alpha > 0.5, patch.near, near[grid])
     return near.astype(np.float32)
+
+
+def fill_gaps(near: np.ndarray) -> np.ndarray:
+    """Ungueltige Werte (NaN, unendlich) aus der Umgebung auffuellen, damit Editor und 3D nie leer bleiben."""
+    bad = ~np.isfinite(near)
+    if not bad.any():
+        return near
+    near = np.where(bad, 0, near).astype(np.float32)
+    weight = (~bad).astype(np.float32)
+    size = 3
+    while bad.any() and size < max(near.shape):
+        total = cv2.blur(near * weight, (size, size))
+        count = cv2.blur(weight, (size, size))
+        found = bad & (count > 1e-3)
+        near[found] = total[found] / count[found]
+        weight[found] = 1
+        bad &= ~found
+        size *= 2
+    near[bad] = float(np.median(near[~bad])) if (~bad).any() else 0.5
+    return near
+
